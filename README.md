@@ -2,7 +2,7 @@
 
 Локальная GUI-версия ClipSave для Windows 11.
 
-<img width="982" height="732" alt="image" src="https://github.com/user-attachments/assets/0b142333-5f97-467a-b487-bd8d7fa07f6e" />
+<img width="979" height="728" alt="image" src="https://github.com/user-attachments/assets/674d92dd-4f79-4e10-b83a-314b1f61beed" />
 
 
 ## Что умеет
