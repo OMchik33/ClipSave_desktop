@@ -23,10 +23,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .app_paths import APP_NAME, COOKIES_PATH, RULES_PATH, YTDLP_EXE_PATH
+from .app_paths import APP_NAME, COOKIES_PATH, DENO_EXE_PATH, RULES_PATH, YTDLP_EXE_PATH
 from .downloader import DownloadRequest, analyze_url, download_media
 from .settings import AppSettings, load_settings, save_settings
-from .ytdlp_manager import check_status, download_ytdlp, find_ffmpeg_location
+from .ytdlp_manager import check_deno_status, check_ffmpeg_status, check_status, download_deno, download_ffmpeg, download_ytdlp, find_deno_path, find_ffmpeg_location
 
 
 class JobWorker(QObject):
@@ -46,6 +46,10 @@ class JobWorker(QObject):
         try:
             if self.job == "download_ytdlp":
                 download_ytdlp(self.message.emit)
+            elif self.job == "download_ffmpeg":
+                download_ffmpeg(self.message.emit)
+            elif self.job == "download_deno":
+                download_deno(self.message.emit)
             elif self.job == "analyze":
                 if not self.url:
                     raise RuntimeError("Не указана ссылка.")
@@ -74,7 +78,7 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._load_state_to_ui()
         self._refresh_status()
-        self._check_ytdlp_on_start()
+        self._check_tools_on_start()
 
     def _build_ui(self) -> None:
         root = QWidget(self)
@@ -124,14 +128,20 @@ class MainWindow(QMainWindow):
         self.audio_button = QPushButton("Скачать MP3")
         self.thumb_button = QPushButton("Скачать обложку")
         self.ytdlp_button = QPushButton("Проверить / обновить yt-dlp.exe")
+        self.ffmpeg_button = QPushButton("Скачать / переустановить ffmpeg.exe")
+        self.deno_button = QPushButton("Скачать / переустановить deno.exe")
         self.video_button.clicked.connect(lambda: self.download_clicked("video"))
         self.audio_button.clicked.connect(lambda: self.download_clicked("audio"))
         self.thumb_button.clicked.connect(lambda: self.download_clicked("thumbnail"))
         self.ytdlp_button.clicked.connect(self.update_ytdlp_clicked)
+        self.ffmpeg_button.clicked.connect(self.download_ffmpeg_clicked)
+        self.deno_button.clicked.connect(self.download_deno_clicked)
         actions.addWidget(self.video_button)
         actions.addWidget(self.audio_button)
         actions.addWidget(self.thumb_button)
         actions.addWidget(self.ytdlp_button)
+        actions.addWidget(self.ffmpeg_button)
+        actions.addWidget(self.deno_button)
         layout.addLayout(actions)
 
         self.status_label = QLabel()
@@ -168,11 +178,12 @@ class MainWindow(QMainWindow):
         cookies = "найден" if COOKIES_PATH.exists() else "не найден"
         ytdlp = "найден" if YTDLP_EXE_PATH.exists() else "не найден"
         ffmpeg = "найден" if find_ffmpeg_location() else "не найден"
+        deno = "найден" if find_deno_path() else "не найден"
         self.status_label.setText(
-            f"yt-dlp.exe: {ytdlp} | cookies.txt: {cookies} | ffmpeg: {ffmpeg} | правила: {RULES_PATH.name}"
+            f"yt-dlp.exe: {ytdlp} | cookies.txt: {cookies} | ffmpeg: {ffmpeg} | deno: {deno} | правила: {RULES_PATH.name}"
         )
 
-    def _check_ytdlp_on_start(self) -> None:
+    def _check_tools_on_start(self) -> None:
         if not YTDLP_EXE_PATH.exists():
             answer = QMessageBox.question(
                 self,
@@ -181,21 +192,41 @@ class MainWindow(QMainWindow):
             )
             if answer == QMessageBox.StandardButton.Yes:
                 self._start_worker(JobWorker("download_ytdlp"))
-            return
+                return
+        else:
+            try:
+                status = check_status()
+            except Exception:
+                status = None
 
-        try:
-            status = check_status()
-        except Exception:
-            return
+            if status and status.update_available:
+                answer = QMessageBox.question(
+                    self,
+                    "Доступно обновление yt-dlp.exe",
+                    f"Локальная версия: {status.local_version}\nНовая версия: {status.latest_version}\n\nОбновить сейчас?",
+                )
+                if answer == QMessageBox.StandardButton.Yes:
+                    self._start_worker(JobWorker("download_ytdlp"))
+                    return
 
-        if status.update_available:
+        if not find_ffmpeg_location():
             answer = QMessageBox.question(
                 self,
-                "Доступно обновление yt-dlp.exe",
-                f"Локальная версия: {status.local_version}\nНовая версия: {status.latest_version}\n\nОбновить сейчас?",
+                "ffmpeg.exe не найден",
+                "FFmpeg нужен для MP3 и склейки видео+аудио. Скачать его автоматически?",
             )
             if answer == QMessageBox.StandardButton.Yes:
-                self._start_worker(JobWorker("download_ytdlp"))
+                self._start_worker(JobWorker("download_ffmpeg"))
+                return
+
+        if not find_deno_path():
+            answer = QMessageBox.question(
+                self,
+                "deno.exe не найден",
+                "Deno нужен yt-dlp для корректной работы с YouTube JavaScript-задачами. Скачать его автоматически?",
+            )
+            if answer == QMessageBox.StandardButton.Yes:
+                self._start_worker(JobWorker("download_deno"))
 
     def choose_download_dir(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Выбери папку скачивания", self.download_dir_input.text())
@@ -213,6 +244,8 @@ class MainWindow(QMainWindow):
             self.audio_button,
             self.thumb_button,
             self.ytdlp_button,
+            self.ffmpeg_button,
+            self.deno_button,
             self.browse_button,
         ]:
             widget.setEnabled(not busy)
@@ -248,10 +281,13 @@ class MainWindow(QMainWindow):
         self._append_log("Задача завершена.")
 
     def _thread_finished(self) -> None:
+        finished_job = self.worker.job if self.worker else None
         self.thread = None
         self.worker = None
         self._set_busy(False)
         self._refresh_status()
+        if finished_job in {"download_ytdlp", "download_ffmpeg", "download_deno"}:
+            self._check_tools_on_start()
 
     def analyze_clicked(self) -> None:
         url = self.url_input.text().strip()
@@ -275,6 +311,30 @@ class MainWindow(QMainWindow):
             use_cookies=self.settings.use_cookies,
         )
         self._start_worker(JobWorker("download", request=request))
+
+    def download_ffmpeg_clicked(self) -> None:
+        status = check_ffmpeg_status()
+        if status.exists:
+            answer = QMessageBox.question(
+                self,
+                "Переустановить ffmpeg.exe?",
+                f"FFmpeg уже найден: {status.location}\n\nСкачать и заменить локальный ffmpeg.exe?",
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        self._start_worker(JobWorker("download_ffmpeg"))
+
+    def download_deno_clicked(self) -> None:
+        status = check_deno_status()
+        if status.exists:
+            answer = QMessageBox.question(
+                self,
+                "Переустановить deno.exe?",
+                f"Deno уже найден: {status.location}\n\nСкачать и заменить локальный deno.exe?",
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        self._start_worker(JobWorker("download_deno"))
 
     def update_ytdlp_clicked(self) -> None:
         if not YTDLP_EXE_PATH.exists():

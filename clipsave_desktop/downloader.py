@@ -9,7 +9,7 @@ from typing import Callable
 
 from .app_paths import APP_DIR, COOKIES_PATH, YTDLP_EXE_PATH
 from .rules import FormatAttempt, get_attempts
-from .ytdlp_manager import find_ffmpeg_location
+from .ytdlp_manager import find_deno_path, find_ffmpeg_location
 
 
 class DownloadError(RuntimeError):
@@ -52,6 +52,10 @@ def _base_command(request: DownloadRequest) -> list[str]:
     ffmpeg_location = find_ffmpeg_location()
     if ffmpeg_location:
         cmd += ["--ffmpeg-location", ffmpeg_location]
+
+    deno_path = find_deno_path()
+    if deno_path:
+        cmd += ["--js-runtimes", f"deno:{deno_path}"]
 
     return cmd
 
@@ -154,6 +158,11 @@ def analyze_url(url: str, use_cookies: bool, progress: Callable[[str], None]) ->
     ]
     if use_cookies and COOKIES_PATH.exists():
         cmd += ["--cookies", str(COOKIES_PATH)]
+
+    deno_path = find_deno_path()
+    if deno_path:
+        cmd += ["--js-runtimes", f"deno:{deno_path}"]
+
     cmd.append(url)
 
     code, output = _run_command(cmd, progress)

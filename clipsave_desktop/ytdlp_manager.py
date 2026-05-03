@@ -6,14 +6,17 @@ import shutil
 import subprocess
 import tempfile
 import urllib.request
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from .app_paths import APP_DIR, YTDLP_EXE_PATH
+from .app_paths import APP_DIR, DENO_DIR, DENO_EXE_PATH, FFMPEG_BIN_DIR, FFMPEG_EXE_PATH, FFPROBE_EXE_PATH, YTDLP_EXE_PATH
 
 GITHUB_API_LATEST = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest"
 YTDLP_EXE_LATEST_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
+FFMPEG_ZIP_URL = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+DENO_ZIP_URL = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip"
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,6 +25,20 @@ class YtDlpStatus:
     local_version: str | None
     latest_version: str | None
     update_available: bool
+    error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class FfmpegStatus:
+    exists: bool
+    location: str | None
+    error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DenoStatus:
+    exists: bool
+    location: str | None
     error: str | None = None
 
 
@@ -113,15 +130,149 @@ def download_ytdlp(progress: Callable[[str], None] | None = None) -> None:
 def find_ffmpeg_location() -> str | None:
     local_files = [
         APP_DIR / "ffmpeg.exe",
-        APP_DIR / "ffmpeg" / "bin" / "ffmpeg.exe",
+        FFMPEG_EXE_PATH,
     ]
     for path in local_files:
         if path.exists():
-            if path.name.lower() == "ffmpeg.exe":
-                return str(path.parent)
-            return str(path)
+            return str(path.parent)
 
     found = shutil.which("ffmpeg")
     if found:
         return str(Path(found).parent)
     return None
+
+
+def check_ffmpeg_status() -> FfmpegStatus:
+    location = find_ffmpeg_location()
+    return FfmpegStatus(exists=bool(location), location=location)
+
+
+def download_ffmpeg(progress: Callable[[str], None] | None = None) -> None:
+    APP_DIR.mkdir(parents=True, exist_ok=True)
+    FFMPEG_BIN_DIR.mkdir(parents=True, exist_ok=True)
+    if progress:
+        progress("Скачиваю FFmpeg release essentials для Windows...")
+
+    req = urllib.request.Request(
+        FFMPEG_ZIP_URL,
+        headers={"User-Agent": "ClipSave_desktop"},
+    )
+    fd, tmp_name = tempfile.mkstemp(prefix="ffmpeg-", suffix=".zip", dir=str(APP_DIR))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+
+    try:
+        with urllib.request.urlopen(req, timeout=180) as response, tmp_path.open("wb") as out:
+            shutil.copyfileobj(response, out)
+
+        if tmp_path.stat().st_size < 10 * 1024 * 1024:
+            raise RuntimeError("Скачанный архив FFmpeg подозрительно маленький. Установка отменена.")
+
+        ffmpeg_member: str | None = None
+        ffprobe_member: str | None = None
+        with zipfile.ZipFile(tmp_path) as archive:
+            for name in archive.namelist():
+                normalized = name.replace("\\", "/").lower()
+                if normalized.endswith("/bin/ffmpeg.exe"):
+                    ffmpeg_member = name
+                elif normalized.endswith("/bin/ffprobe.exe"):
+                    ffprobe_member = name
+
+            if not ffmpeg_member:
+                raise RuntimeError("В архиве не найден ffmpeg.exe.")
+
+            _extract_zip_member(archive, ffmpeg_member, FFMPEG_EXE_PATH)
+            if ffprobe_member:
+                _extract_zip_member(archive, ffprobe_member, FFPROBE_EXE_PATH)
+
+        if progress:
+            progress("ffmpeg.exe готов.")
+            if FFPROBE_EXE_PATH.exists():
+                progress("ffprobe.exe готов.")
+    finally:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except Exception:
+            pass
+
+
+def find_deno_path() -> str | None:
+    local_files = [
+        APP_DIR / "deno.exe",
+        DENO_EXE_PATH,
+    ]
+    for path in local_files:
+        if path.exists():
+            return str(path)
+
+    found = shutil.which("deno")
+    if found:
+        return str(Path(found))
+    return None
+
+
+def check_deno_status() -> DenoStatus:
+    path = find_deno_path()
+    return DenoStatus(exists=bool(path), location=path)
+
+
+def download_deno(progress: Callable[[str], None] | None = None) -> None:
+    APP_DIR.mkdir(parents=True, exist_ok=True)
+    DENO_DIR.mkdir(parents=True, exist_ok=True)
+    if progress:
+        progress("Скачиваю Deno runtime для Windows...")
+
+    req = urllib.request.Request(
+        DENO_ZIP_URL,
+        headers={"User-Agent": "ClipSave_desktop"},
+    )
+    fd, tmp_name = tempfile.mkstemp(prefix="deno-", suffix=".zip", dir=str(APP_DIR))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+
+    try:
+        with urllib.request.urlopen(req, timeout=120) as response, tmp_path.open("wb") as out:
+            shutil.copyfileobj(response, out)
+
+        if tmp_path.stat().st_size < 5 * 1024 * 1024:
+            raise RuntimeError("Скачанный архив Deno подозрительно маленький. Установка отменена.")
+
+        with zipfile.ZipFile(tmp_path) as archive:
+            deno_member: str | None = None
+            for name in archive.namelist():
+                normalized = name.replace("\\", "/").lower()
+                if normalized.endswith("deno.exe"):
+                    deno_member = name
+                    break
+
+            if not deno_member:
+                raise RuntimeError("В архиве не найден deno.exe.")
+
+            _extract_zip_member(archive, deno_member, DENO_EXE_PATH)
+
+        if progress:
+            progress("deno.exe готов.")
+    finally:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except Exception:
+            pass
+
+
+def _extract_zip_member(archive: zipfile.ZipFile, member: str, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=target.stem + "-", suffix=target.suffix, dir=str(target.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        with archive.open(member) as source, tmp_path.open("wb") as out:
+            shutil.copyfileobj(source, out)
+        tmp_path.replace(target)
+    finally:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except Exception:
+            pass
