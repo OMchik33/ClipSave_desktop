@@ -23,18 +23,34 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .app_paths import APP_NAME, COOKIES_PATH, DENO_EXE_PATH, RULES_PATH, YTDLP_EXE_PATH
-from .downloader import DownloadRequest, analyze_url, download_media
+from .app_paths import APP_NAME, COOKIES_PATH, RULES_PATH, YTDLP_EXE_PATH
+from .downloader import AnalysisResult, DownloadRequest, analyze_url, download_media
 from .settings import AppSettings, load_settings, save_settings
-from .ytdlp_manager import check_deno_status, check_ffmpeg_status, check_status, download_deno, download_ffmpeg, download_ytdlp, find_deno_path, find_ffmpeg_location
+from .ytdlp_manager import (
+    check_deno_status,
+    check_ffmpeg_status,
+    check_status,
+    download_deno,
+    download_ffmpeg,
+    download_ytdlp,
+    find_deno_path,
+    find_ffmpeg_location,
+)
 
 
 class JobWorker(QObject):
     message = Signal(str)
     failed = Signal(str)
     finished = Signal()
+    analysis_finished = Signal(object)
 
-    def __init__(self, job: str, request: DownloadRequest | None = None, url: str | None = None, use_cookies: bool = True):
+    def __init__(
+        self,
+        job: str,
+        request: DownloadRequest | None = None,
+        url: str | None = None,
+        use_cookies: bool = True,
+    ):
         super().__init__()
         self.job = job
         self.request = request
@@ -53,7 +69,8 @@ class JobWorker(QObject):
             elif self.job == "analyze":
                 if not self.url:
                     raise RuntimeError("Не указана ссылка.")
-                analyze_url(self.url, self.use_cookies, self.message.emit)
+                result = analyze_url(self.url, self.use_cookies, self.message.emit)
+                self.analysis_finished.emit(result)
             elif self.job == "download":
                 if not self.request:
                     raise RuntimeError("Не переданы параметры скачивания.")
@@ -72,9 +89,10 @@ class MainWindow(QMainWindow):
         self.settings: AppSettings = load_settings()
         self.thread: QThread | None = None
         self.worker: JobWorker | None = None
+        self.analysis_result: AnalysisResult | None = None
 
         self.setWindowTitle(APP_NAME)
-        self.resize(900, 640)
+        self.resize(980, 700)
         self._build_ui()
         self._load_state_to_ui()
         self._refresh_status()
@@ -93,7 +111,9 @@ class MainWindow(QMainWindow):
         url_layout = QGridLayout(url_box)
         self.url_input = QLineEdit()
         self.url_input.setPlaceholderText("Вставь ссылку на видео")
-        self.analyze_button = QPushButton("Анализировать")
+        self.url_input.textChanged.connect(self._url_changed)
+        self.analyze_button = QPushButton("Анализировать форматы")
+        self.analyze_button.setToolTip("Получить список доступных разрешений и выбрать максимальное качество для скачивания.")
         self.analyze_button.clicked.connect(self.analyze_clicked)
         url_layout.addWidget(self.url_input, 0, 0)
         url_layout.addWidget(self.analyze_button, 0, 1)
@@ -107,13 +127,18 @@ class MainWindow(QMainWindow):
         self.browse_button.clicked.connect(self.choose_download_dir)
 
         self.quality_combo = QComboBox()
-        self.quality_combo.addItem("Без ограничения", 0)
-        self.quality_combo.addItem("720p", 720)
-        self.quality_combo.addItem("1080p", 1080)
-        self.quality_combo.addItem("1440p", 1440)
-        self.quality_combo.addItem("2160p", 2160)
-
+        self.quality_combo.setToolTip(
+            "После анализа здесь появятся реальные доступные разрешения для текущей ссылки. "
+            "При скачивании видео будет использовано выбранное ограничение качества."
+        )
         self.cookies_checkbox = QCheckBox("Использовать cookies.txt рядом с EXE")
+        self.convert_mp4_checkbox = QCheckBox("После скачивания перекодировать видео в MP4 формат")
+        self.convert_mp4_checkbox.setToolTip(
+            "Если итоговое видео не является совместимым MP4 H.264/AAC, приложение перекодирует его через ffmpeg. "
+            "Это дольше, но повышает совместимость с плеерами, телефонами, Telegram и видеоредакторами."
+        )
+        self.analysis_label = QLabel("Форматы ещё не анализировались. Можно скачать сразу или сначала нажать «Анализировать форматы».")
+        self.analysis_label.setWordWrap(True)
 
         settings_layout.addWidget(QLabel("Папка скачивания:"), 0, 0)
         settings_layout.addWidget(self.download_dir_input, 0, 1)
@@ -121,6 +146,8 @@ class MainWindow(QMainWindow):
         settings_layout.addWidget(QLabel("Качество видео:"), 1, 0)
         settings_layout.addWidget(self.quality_combo, 1, 1)
         settings_layout.addWidget(self.cookies_checkbox, 2, 1)
+        settings_layout.addWidget(self.convert_mp4_checkbox, 3, 1)
+        settings_layout.addWidget(self.analysis_label, 4, 1, 1, 2)
         layout.addWidget(settings_box)
 
         actions = QHBoxLayout()
@@ -160,18 +187,31 @@ class MainWindow(QMainWindow):
 
         self.setCentralWidget(root)
 
-    def _load_state_to_ui(self) -> None:
-        self.download_dir_input.setText(self.settings.download_dir)
-        self.cookies_checkbox.setChecked(self.settings.use_cookies)
+    def _fill_default_quality_combo(self) -> None:
+        self.quality_combo.blockSignals(True)
+        self.quality_combo.clear()
+        self.quality_combo.addItem("Без ограничения", 0)
+        self.quality_combo.addItem("720p", 720)
+        self.quality_combo.addItem("1080p", 1080)
+        self.quality_combo.addItem("1440p", 1440)
+        self.quality_combo.addItem("2160p", 2160)
         for index in range(self.quality_combo.count()):
             if self.quality_combo.itemData(index) == self.settings.max_height:
                 self.quality_combo.setCurrentIndex(index)
                 break
+        self.quality_combo.blockSignals(False)
+
+    def _load_state_to_ui(self) -> None:
+        self.download_dir_input.setText(self.settings.download_dir)
+        self.cookies_checkbox.setChecked(self.settings.use_cookies)
+        self.convert_mp4_checkbox.setChecked(self.settings.convert_video_to_mp4)
+        self._fill_default_quality_combo()
 
     def _save_ui_to_settings(self) -> None:
         self.settings.download_dir = self.download_dir_input.text().strip()
-        self.settings.max_height = int(self.quality_combo.currentData())
+        self.settings.max_height = int(self.quality_combo.currentData() or 0)
         self.settings.use_cookies = self.cookies_checkbox.isChecked()
+        self.settings.convert_video_to_mp4 = self.convert_mp4_checkbox.isChecked()
         save_settings(self.settings)
 
     def _refresh_status(self) -> None:
@@ -247,6 +287,11 @@ class MainWindow(QMainWindow):
             self.ffmpeg_button,
             self.deno_button,
             self.browse_button,
+            self.cookies_checkbox,
+            self.convert_mp4_checkbox,
+            self.quality_combo,
+            self.download_dir_input,
+            self.url_input,
         ]:
             widget.setEnabled(not busy)
         if busy:
@@ -267,6 +312,7 @@ class MainWindow(QMainWindow):
         self.worker.message.connect(self._append_log)
         self.worker.failed.connect(self._worker_failed)
         self.worker.finished.connect(self._worker_finished)
+        self.worker.analysis_finished.connect(self._analysis_finished)
         self.worker.failed.connect(self.thread.quit)
         self.worker.finished.connect(self.thread.quit)
         self.thread.finished.connect(self._thread_finished)
@@ -289,6 +335,40 @@ class MainWindow(QMainWindow):
         if finished_job in {"download_ytdlp", "download_ffmpeg", "download_deno"}:
             self._check_tools_on_start()
 
+    def _url_changed(self, text: str) -> None:
+        if self.analysis_result and text.strip() != self.analysis_result.url:
+            self.analysis_result = None
+            self._fill_default_quality_combo()
+            self.analysis_label.setText(
+                "Ссылка изменена. Форматы для новой ссылки ещё не анализировались."
+            )
+
+    def _analysis_finished(self, result: AnalysisResult) -> None:
+        self.analysis_result = result
+        self.quality_combo.blockSignals(True)
+        self.quality_combo.clear()
+
+        if result.heights:
+            self.quality_combo.addItem(f"Лучшее доступное ({result.max_height}p)", result.max_height)
+            for height in result.heights:
+                self.quality_combo.addItem(f"До {height}p", height)
+            self.quality_combo.setCurrentIndex(0)
+            self.analysis_label.setText(
+                f"Проанализировано: {result.title}\n"
+                f"Максимальное доступное качество: {result.max_height}p. "
+                "Скачивание видео будет использовать выбранное значение из списка."
+            )
+        else:
+            self.quality_combo.addItem("Без ограничения", 0)
+            self.quality_combo.setCurrentIndex(0)
+            self.analysis_label.setText(
+                f"Проанализировано: {result.title}\n"
+                "Список разрешений определить не удалось. Скачивание будет без ограничения качества."
+            )
+
+        self.quality_combo.blockSignals(False)
+        self._save_ui_to_settings()
+
     def analyze_clicked(self) -> None:
         url = self.url_input.text().strip()
         if not url:
@@ -309,6 +389,7 @@ class MainWindow(QMainWindow):
             download_dir=Path(self.settings.download_dir),
             max_height=self.settings.max_height,
             use_cookies=self.settings.use_cookies,
+            convert_video_to_mp4=self.settings.convert_video_to_mp4,
         )
         self._start_worker(JobWorker("download", request=request))
 

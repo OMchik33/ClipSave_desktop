@@ -12,6 +12,7 @@ class AppSettings:
     download_dir: str
     max_height: int = 1080
     use_cookies: bool = True
+    convert_video_to_mp4: bool = False
     last_mode: str = "video"
 
 
