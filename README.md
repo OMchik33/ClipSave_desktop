@@ -2,7 +2,8 @@
 
 Локальная GUI-версия ClipSave для Windows 11.
 
-Это отдельное приложение, а не переделка серверной версии ClipSave.
+<img width="982" height="732" alt="image" src="https://github.com/user-attachments/assets/0b142333-5f97-467a-b487-bd8d7fa07f6e" />
+
 
 ## Что умеет
 
