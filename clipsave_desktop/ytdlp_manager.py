@@ -17,6 +17,41 @@ GITHUB_API_LATEST = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest"
 YTDLP_EXE_LATEST_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
 FFMPEG_ZIP_URL = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
 DENO_ZIP_URL = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip"
+PROGRESS_PREFIX = "__CLIPSAVE_PROGRESS__:"
+
+
+def _emit_percent(progress: Callable[[str], None] | None, percent: int, label: str = "") -> None:
+    if not progress:
+        return
+    percent = max(0, min(100, int(percent)))
+    safe_label = label.replace("\n", " ").strip()
+    progress(f"{PROGRESS_PREFIX}{percent}:{safe_label}")
+
+
+def _download_url_to_file(url: str, target: Path, timeout: int, progress: Callable[[str], None] | None, label: str) -> None:
+    req = urllib.request.Request(url, headers={"User-Agent": "ClipSave_desktop"})
+    with urllib.request.urlopen(req, timeout=timeout) as response, target.open("wb") as out:
+        total_raw = response.headers.get("Content-Length")
+        try:
+            total = int(total_raw) if total_raw else 0
+        except ValueError:
+            total = 0
+
+        downloaded = 0
+        last_percent = -1
+        while True:
+            chunk = response.read(1024 * 256)
+            if not chunk:
+                break
+            out.write(chunk)
+            downloaded += len(chunk)
+            if total > 0:
+                percent = int(downloaded * 100 / total)
+                if percent != last_percent:
+                    last_percent = percent
+                    _emit_percent(progress, percent, label)
+        if total > 0:
+            _emit_percent(progress, 100, label)
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,8 +147,7 @@ def download_ytdlp(progress: Callable[[str], None] | None = None) -> None:
     tmp_path = Path(tmp_name)
 
     try:
-        with urllib.request.urlopen(req, timeout=60) as response, tmp_path.open("wb") as out:
-            shutil.copyfileobj(response, out)
+        _download_url_to_file(YTDLP_EXE_LATEST_URL, tmp_path, 60, progress, "Скачивание yt-dlp.exe")
         if tmp_path.stat().st_size < 1024 * 1024:
             raise RuntimeError("Скачанный yt-dlp.exe подозрительно маленький. Обновление отменено.")
         tmp_path.replace(YTDLP_EXE_PATH)
@@ -162,8 +196,7 @@ def download_ffmpeg(progress: Callable[[str], None] | None = None) -> None:
     tmp_path = Path(tmp_name)
 
     try:
-        with urllib.request.urlopen(req, timeout=180) as response, tmp_path.open("wb") as out:
-            shutil.copyfileobj(response, out)
+        _download_url_to_file(FFMPEG_ZIP_URL, tmp_path, 180, progress, "Скачивание ffmpeg")
 
         if tmp_path.stat().st_size < 10 * 1024 * 1024:
             raise RuntimeError("Скачанный архив FFmpeg подозрительно маленький. Установка отменена.")
@@ -232,8 +265,7 @@ def download_deno(progress: Callable[[str], None] | None = None) -> None:
     tmp_path = Path(tmp_name)
 
     try:
-        with urllib.request.urlopen(req, timeout=120) as response, tmp_path.open("wb") as out:
-            shutil.copyfileobj(response, out)
+        _download_url_to_file(DENO_ZIP_URL, tmp_path, 120, progress, "Скачивание deno.exe")
 
         if tmp_path.stat().st_size < 5 * 1024 * 1024:
             raise RuntimeError("Скачанный архив Deno подозрительно маленький. Установка отменена.")

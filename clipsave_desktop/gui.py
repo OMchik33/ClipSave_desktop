@@ -38,6 +38,9 @@ from .ytdlp_manager import (
 )
 
 
+PROGRESS_PREFIX = "__CLIPSAVE_PROGRESS__:"
+
+
 class JobWorker(QObject):
     message = Signal(str)
     failed = Signal(str)
@@ -154,9 +157,9 @@ class MainWindow(QMainWindow):
         self.video_button = QPushButton("Скачать видео")
         self.audio_button = QPushButton("Скачать MP3")
         self.thumb_button = QPushButton("Скачать обложку")
-        self.ytdlp_button = QPushButton("Проверить / обновить yt-dlp.exe")
-        self.ffmpeg_button = QPushButton("Скачать / переустановить ffmpeg.exe")
-        self.deno_button = QPushButton("Скачать / переустановить deno.exe")
+        self.ytdlp_button = QPushButton("Проверить / скачать yt-dlp.exe")
+        self.ffmpeg_button = QPushButton("Проверить / скачать ffmpeg.exe")
+        self.deno_button = QPushButton("Проверить / скачать deno.exe")
         self.video_button.clicked.connect(lambda: self.download_clicked("video"))
         self.audio_button.clicked.connect(lambda: self.download_clicked("audio"))
         self.thumb_button.clicked.connect(lambda: self.download_clicked("thumbnail"))
@@ -176,8 +179,9 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.status_label)
 
         self.progress = QProgressBar()
-        self.progress.setRange(0, 1)
+        self.progress.setRange(0, 100)
         self.progress.setValue(0)
+        self.progress.setFormat("Ожидание")
         layout.addWidget(self.progress)
 
         self.log = QPlainTextEdit()
@@ -275,6 +279,19 @@ class MainWindow(QMainWindow):
             self._save_ui_to_settings()
 
     def _append_log(self, text: str) -> None:
+        if text.startswith(PROGRESS_PREFIX):
+            payload = text[len(PROGRESS_PREFIX):]
+            raw_percent, _, label = payload.partition(":")
+            try:
+                percent = int(raw_percent)
+            except ValueError:
+                return
+            percent = max(0, min(100, percent))
+            self.progress.setRange(0, 100)
+            self.progress.setValue(percent)
+            self.progress.setFormat(f"{label or 'Прогресс'}: {percent}%")
+            return
+
         self.log.appendPlainText(text)
 
     def _set_busy(self, busy: bool) -> None:
@@ -294,11 +311,13 @@ class MainWindow(QMainWindow):
             self.url_input,
         ]:
             widget.setEnabled(not busy)
+        self.progress.setRange(0, 100)
         if busy:
-            self.progress.setRange(0, 0)
-        else:
-            self.progress.setRange(0, 1)
             self.progress.setValue(0)
+            self.progress.setFormat("Запуск задачи...")
+        else:
+            self.progress.setValue(0)
+            self.progress.setFormat("Ожидание")
 
     def _start_worker(self, worker: JobWorker) -> None:
         if self.thread is not None:
@@ -398,7 +417,7 @@ class MainWindow(QMainWindow):
         if status.exists:
             answer = QMessageBox.question(
                 self,
-                "Переустановить ffmpeg.exe?",
+                "ffmpeg.exe найден",
                 f"FFmpeg уже найден: {status.location}\n\nСкачать и заменить локальный ffmpeg.exe?",
             )
             if answer != QMessageBox.StandardButton.Yes:
@@ -410,7 +429,7 @@ class MainWindow(QMainWindow):
         if status.exists:
             answer = QMessageBox.question(
                 self,
-                "Переустановить deno.exe?",
+                "deno.exe найден",
                 f"Deno уже найден: {status.location}\n\nСкачать и заменить локальный deno.exe?",
             )
             if answer != QMessageBox.StandardButton.Yes:

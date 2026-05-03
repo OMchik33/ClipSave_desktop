@@ -18,6 +18,15 @@ class DownloadError(RuntimeError):
     pass
 
 
+PROGRESS_PREFIX = "__CLIPSAVE_PROGRESS__:"
+
+
+def _emit_percent(progress: Callable[[str], None], percent: int, label: str = "") -> None:
+    percent = max(0, min(100, int(percent)))
+    safe_label = label.replace("\n", " ").strip()
+    progress(f"{PROGRESS_PREFIX}{percent}:{safe_label}")
+
+
 @dataclass(frozen=True, slots=True)
 class DownloadRequest:
     url: str
@@ -80,6 +89,16 @@ def _base_command(request: DownloadRequest) -> list[str]:
     return _add_common_options(cmd, request.use_cookies)
 
 
+def _parse_ytdlp_download_percent(line: str) -> int | None:
+    match = re.search(r"\[download\]\s+(\d+(?:\.\d+)?)%", line)
+    if not match:
+        return None
+    try:
+        return int(float(match.group(1)))
+    except ValueError:
+        return None
+
+
 def _run_command(
     cmd: list[str],
     progress: Callable[[str], None],
@@ -100,6 +119,9 @@ def _run_command(
         clean = line.rstrip("\r\n")
         output_lines.append(clean)
         if clean:
+            percent = _parse_ytdlp_download_percent(clean)
+            if percent is not None:
+                _emit_percent(progress, percent, "Скачивание")
             progress(clean)
 
     return process.wait(), "\n".join(output_lines)
@@ -255,6 +277,38 @@ def _probe_codecs(path: Path) -> tuple[str | None, str | None]:
 
     return video_codec, audio_codec
 
+def _probe_duration_seconds(path: Path) -> float | None:
+    ffprobe = _ffprobe_exe_path()
+    if not ffprobe:
+        return None
+
+    completed = subprocess.run(
+        [
+            str(ffprobe),
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            str(path),
+        ],
+        cwd=str(APP_DIR),
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        creationflags=_creation_flags(),
+    )
+    if completed.returncode != 0:
+        return None
+
+    try:
+        duration = float(completed.stdout.strip())
+    except ValueError:
+        return None
+
+    return duration if duration > 0 else None
+
 
 def _is_compatible_mp4(path: Path) -> bool:
     if path.suffix.lower() != ".mp4":
@@ -281,6 +335,53 @@ def _unique_path(path: Path) -> Path:
     raise DownloadError(f"Не удалось подобрать свободное имя файла для {path.name}")
 
 
+
+
+def _run_ffmpeg_convert_command(
+    cmd: list[str],
+    duration_seconds: float | None,
+    progress: Callable[[str], None],
+) -> tuple[int, str]:
+    process = subprocess.Popen(
+        cmd,
+        cwd=str(APP_DIR),
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        bufsize=1,
+        creationflags=_creation_flags(),
+    )
+
+    output_lines: list[str] = []
+    last_percent = -1
+    assert process.stdout is not None
+    for line in process.stdout:
+        clean = line.rstrip("\r\n")
+        output_lines.append(clean)
+        if not clean:
+            continue
+
+        if clean.startswith("out_time_ms=") and duration_seconds:
+            raw_value = clean.split("=", 1)[1].strip()
+            try:
+                out_time = int(raw_value) / 1_000_000
+            except ValueError:
+                continue
+            percent = int((out_time / duration_seconds) * 100)
+            percent = max(0, min(100, percent))
+            if percent != last_percent:
+                last_percent = percent
+                _emit_percent(progress, percent, "Перекодирование MP4")
+            continue
+
+        if clean.startswith(("frame=", "fps=", "stream_", "bitrate=", "total_size=", "out_time=", "dup_frames=", "drop_frames=", "speed=", "progress=")):
+            continue
+
+        progress(clean)
+
+    return process.wait(), "\n".join(output_lines)
+
+
 def _convert_video_to_mp4(source: Path, progress: Callable[[str], None]) -> Path:
     ffmpeg = _ffmpeg_exe_path()
     if not ffmpeg:
@@ -296,6 +397,8 @@ def _convert_video_to_mp4(source: Path, progress: Callable[[str], None]) -> Path
         target = _unique_path(source.with_suffix(".mp4"))
 
     progress("Перекодирую итоговое видео в MP4 формат...")
+    _emit_percent(progress, 0, "Перекодирование MP4")
+    duration_seconds = _probe_duration_seconds(source)
     cmd = [
         str(ffmpeg),
         "-y",
@@ -317,9 +420,12 @@ def _convert_video_to_mp4(source: Path, progress: Callable[[str], None]) -> Path
         "160k",
         "-movflags",
         "+faststart",
+        "-progress",
+        "pipe:1",
+        "-nostats",
         str(target),
     ]
-    code, output = _run_command(cmd, progress)
+    code, output = _run_ffmpeg_convert_command(cmd, duration_seconds, progress)
     if code != 0:
         try:
             if target.exists():
@@ -330,6 +436,8 @@ def _convert_video_to_mp4(source: Path, progress: Callable[[str], None]) -> Path
 
     if not target.exists():
         raise DownloadError("FFmpeg завершился без ошибки, но итоговый MP4-файл не найден.")
+
+    _emit_percent(progress, 100, "Перекодирование MP4")
 
     try:
         source.unlink()
