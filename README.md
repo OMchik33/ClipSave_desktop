@@ -115,6 +115,17 @@ download_rules.json
 
 Используется команда FFmpeg с `libx264`, `aac`, `crf 23`, `preset veryfast` и `-movflags +faststart`. Это дольше обычного скачивания, но итоговый файл лучше подходит для Windows, телефонов, Telegram, браузеров и видеоредакторов.
 
+## Cookies.txt
+
+Cookies нужны для сайтов, где видео доступно только после входа в аккаунт или без cookies скачивание завершается ошибкой.
+
+Рекомендуемый способ подготовить файл:
+
+- установить расширение Get cookies.txt LOCALLY: https://github.com/kairi003/Get-cookies.txt-LOCALLY/
+- открыть нужный видеосайт в браузере;
+- нажать на иконку расширения;
+- сохранить cookies в формате Netscape с названием `cookies.txt` рядом с файлом `ClipSave_desktop.exe` (в той же папке)
+
 ## Что не перенесено из серверной ClipSave
 
 В desktop-версии специально нет:
