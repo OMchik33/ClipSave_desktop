@@ -414,27 +414,61 @@ class MainWindow(QMainWindow):
 
     def download_ffmpeg_clicked(self) -> None:
         status = check_ffmpeg_status()
-        if status.exists:
+        if status.error:
+            QMessageBox.warning(self, "Не удалось проверить обновление FFmpeg", status.error)
+            return
+
+        if not status.exists:
+            self._start_worker(JobWorker("download_ffmpeg"))
+            return
+
+        if status.update_available:
             answer = QMessageBox.question(
                 self,
-                "ffmpeg.exe найден",
-                f"FFmpeg уже найден: {status.location}\n\nСкачать и заменить локальный ffmpeg.exe?",
+                "Обновить ffmpeg.exe?",
+                f"Локальная версия: {status.local_version or 'неизвестно'}\n"
+                f"Новая версия: {status.latest_version or 'неизвестно'}\n"
+                f"Папка: {status.location}\n\n"
+                "Скачать и заменить локальный ffmpeg.exe?",
             )
-            if answer != QMessageBox.StandardButton.Yes:
-                return
-        self._start_worker(JobWorker("download_ffmpeg"))
+            if answer == QMessageBox.StandardButton.Yes:
+                self._start_worker(JobWorker("download_ffmpeg"))
+            return
+
+        QMessageBox.information(
+            self,
+            "ffmpeg.exe актуален",
+            f"Текущая версия: {status.local_version or 'неизвестно'}\nПапка: {status.location}",
+        )
 
     def download_deno_clicked(self) -> None:
         status = check_deno_status()
-        if status.exists:
+        if status.error:
+            QMessageBox.warning(self, "Не удалось проверить обновление Deno", status.error)
+            return
+
+        if not status.exists:
+            self._start_worker(JobWorker("download_deno"))
+            return
+
+        if status.update_available:
             answer = QMessageBox.question(
                 self,
-                "deno.exe найден",
-                f"Deno уже найден: {status.location}\n\nСкачать и заменить локальный deno.exe?",
+                "Обновить deno.exe?",
+                f"Локальная версия: {status.local_version or 'неизвестно'}\n"
+                f"Новая версия: {status.latest_version or 'неизвестно'}\n"
+                f"Файл: {status.location}\n\n"
+                "Скачать и заменить локальный deno.exe?",
             )
-            if answer != QMessageBox.StandardButton.Yes:
-                return
-        self._start_worker(JobWorker("download_deno"))
+            if answer == QMessageBox.StandardButton.Yes:
+                self._start_worker(JobWorker("download_deno"))
+            return
+
+        QMessageBox.information(
+            self,
+            "deno.exe актуален",
+            f"Текущая версия: {status.local_version or 'неизвестно'}\nФайл: {status.location}",
+        )
 
     def update_ytdlp_clicked(self) -> None:
         if not YTDLP_EXE_PATH.exists():

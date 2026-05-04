@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -14,6 +15,8 @@ from typing import Callable
 from .app_paths import APP_DIR, DENO_DIR, DENO_EXE_PATH, FFMPEG_BIN_DIR, FFMPEG_EXE_PATH, FFPROBE_EXE_PATH, YTDLP_EXE_PATH
 
 GITHUB_API_LATEST = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest"
+DENO_GITHUB_API_LATEST = "https://api.github.com/repos/denoland/deno/releases/latest"
+FFMPEG_RELEASE_VERSION_URL = "https://www.gyan.dev/ffmpeg/builds/release-version"
 YTDLP_EXE_LATEST_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
 FFMPEG_ZIP_URL = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
 DENO_ZIP_URL = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip"
@@ -26,6 +29,10 @@ def _emit_percent(progress: Callable[[str], None] | None, percent: int, label: s
     percent = max(0, min(100, int(percent)))
     safe_label = label.replace("\n", " ").strip()
     progress(f"{PROGRESS_PREFIX}{percent}:{safe_label}")
+
+
+def _creation_flags() -> int:
+    return subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 
 
 def _download_url_to_file(url: str, target: Path, timeout: int, progress: Callable[[str], None] | None, label: str) -> None:
@@ -54,6 +61,43 @@ def _download_url_to_file(url: str, target: Path, timeout: int, progress: Callab
             _emit_percent(progress, 100, label)
 
 
+def _read_text_url(url: str, timeout: int = 15) -> str:
+    req = urllib.request.Request(url, headers={"User-Agent": "ClipSave_desktop"})
+    with urllib.request.urlopen(req, timeout=timeout) as response:
+        return response.read().decode("utf-8", errors="replace").strip()
+
+
+def _get_github_latest_tag(api_url: str, timeout: int = 15) -> str | None:
+    req = urllib.request.Request(
+        api_url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "ClipSave_desktop",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as response:
+        data = json.loads(response.read().decode("utf-8"))
+    tag = str(data.get("tag_name") or "").strip()
+    return tag or None
+
+
+def _normalize_version(version: str | None) -> str | None:
+    if not version:
+        return None
+    value = version.strip()
+    if value.lower().startswith("v"):
+        value = value[1:]
+    return value or None
+
+
+def _versions_match(local_version: str | None, latest_version: str | None) -> bool:
+    local = _normalize_version(local_version)
+    latest = _normalize_version(latest_version)
+    if not local or not latest:
+        return False
+    return local == latest or local.startswith(latest)
+
+
 @dataclass(frozen=True, slots=True)
 class YtDlpStatus:
     exists: bool
@@ -67,6 +111,9 @@ class YtDlpStatus:
 class FfmpegStatus:
     exists: bool
     location: str | None
+    local_version: str | None
+    latest_version: str | None
+    update_available: bool
     error: str | None = None
 
 
@@ -74,6 +121,9 @@ class FfmpegStatus:
 class DenoStatus:
     exists: bool
     location: str | None
+    local_version: str | None
+    latest_version: str | None
+    update_available: bool
     error: str | None = None
 
 
@@ -87,7 +137,7 @@ def _run_version() -> str | None:
             text=True,
             capture_output=True,
             timeout=15,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            creationflags=_creation_flags(),
         )
         if completed.returncode == 0:
             return completed.stdout.strip().splitlines()[0].strip()
@@ -97,17 +147,7 @@ def _run_version() -> str | None:
 
 
 def get_latest_version(timeout: int = 15) -> str | None:
-    req = urllib.request.Request(
-        GITHUB_API_LATEST,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "User-Agent": "ClipSave_desktop",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as response:
-        data = json.loads(response.read().decode("utf-8"))
-    tag = str(data.get("tag_name") or "").strip()
-    return tag or None
+    return _get_github_latest_tag(GITHUB_API_LATEST, timeout)
 
 
 def check_status() -> YtDlpStatus:
@@ -124,7 +164,7 @@ def check_status() -> YtDlpStatus:
             error=str(exc),
         )
 
-    update_available = bool(local_version and latest_version and local_version != latest_version)
+    update_available = exists and not _versions_match(local_version, latest_version)
     return YtDlpStatus(
         exists=exists,
         local_version=local_version,
@@ -138,10 +178,6 @@ def download_ytdlp(progress: Callable[[str], None] | None = None) -> None:
     if progress:
         progress("Скачиваю yt-dlp.exe с официального GitHub-релиза...")
 
-    req = urllib.request.Request(
-        YTDLP_EXE_LATEST_URL,
-        headers={"User-Agent": "ClipSave_desktop"},
-    )
     fd, tmp_name = tempfile.mkstemp(prefix="yt-dlp-", suffix=".exe", dir=str(APP_DIR))
     os.close(fd)
     tmp_path = Path(tmp_name)
@@ -152,7 +188,8 @@ def download_ytdlp(progress: Callable[[str], None] | None = None) -> None:
             raise RuntimeError("Скачанный yt-dlp.exe подозрительно маленький. Обновление отменено.")
         tmp_path.replace(YTDLP_EXE_PATH)
         if progress:
-            progress("yt-dlp.exe готов.")
+            version = _run_version()
+            progress(f"yt-dlp.exe готов. Версия: {version or 'не удалось определить'}")
     finally:
         try:
             if tmp_path.exists():
@@ -176,9 +213,156 @@ def find_ffmpeg_location() -> str | None:
     return None
 
 
+def _ffmpeg_exe_for_status() -> Path | None:
+    local_files = [
+        APP_DIR / "ffmpeg.exe",
+        FFMPEG_EXE_PATH,
+    ]
+    for path in local_files:
+        if path.exists():
+            return path
+
+    found = shutil.which("ffmpeg")
+    if found:
+        return Path(found)
+    return None
+
+
+def _run_ffmpeg_version() -> str | None:
+    ffmpeg_path = _ffmpeg_exe_for_status()
+    if not ffmpeg_path:
+        return None
+    try:
+        completed = subprocess.run(
+            [str(ffmpeg_path), "-version"],
+            cwd=str(APP_DIR),
+            text=True,
+            capture_output=True,
+            timeout=15,
+            creationflags=_creation_flags(),
+        )
+        if completed.returncode != 0:
+            return None
+        first_line = completed.stdout.strip().splitlines()[0].strip()
+        match = re.search(r"ffmpeg version\s+([^\s]+)", first_line, flags=re.IGNORECASE)
+        if not match:
+            return first_line or None
+        version = match.group(1).strip()
+        version = version.removeprefix("n") if version.startswith("n") and version[1:2].isdigit() else version
+        version = version.split("-")[0].strip()
+        return version or None
+    except Exception:
+        return None
+
+
+def get_latest_ffmpeg_version(timeout: int = 15) -> str | None:
+    return _read_text_url(FFMPEG_RELEASE_VERSION_URL, timeout)
+
+
 def check_ffmpeg_status() -> FfmpegStatus:
     location = find_ffmpeg_location()
-    return FfmpegStatus(exists=bool(location), location=location)
+    exists = bool(location)
+    local_version = _run_ffmpeg_version()
+    try:
+        latest_version = get_latest_ffmpeg_version()
+    except Exception as exc:
+        return FfmpegStatus(
+            exists=exists,
+            location=location,
+            local_version=local_version,
+            latest_version=None,
+            update_available=False,
+            error=str(exc),
+        )
+
+    update_available = exists and not _versions_match(local_version, latest_version)
+    return FfmpegStatus(
+        exists=exists,
+        location=location,
+        local_version=local_version,
+        latest_version=latest_version,
+        update_available=update_available,
+    )
+
+
+def _find_7zip_exe() -> Path | None:
+    for name in ("7z", "7z.exe", "7zz", "7zz.exe"):
+        found = shutil.which(name)
+        if found:
+            return Path(found)
+
+    candidates = []
+    for env_name in ("ProgramFiles", "ProgramFiles(x86)"):
+        root = os.environ.get(env_name)
+        if root:
+            candidates.append(Path(root) / "7-Zip" / "7z.exe")
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        candidates.append(Path(local) / "Programs" / "7-Zip" / "7z.exe")
+
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def _extract_archive_with_7zip(archive_path: Path, extract_dir: Path, progress: Callable[[str], None] | None = None) -> None:
+    seven_zip = _find_7zip_exe()
+    if not seven_zip:
+        raise RuntimeError(
+            "Стандартная распаковка архива FFmpeg не сработала, а 7-Zip не найден. "
+            "Установи 7-Zip или добавь 7z.exe в PATH, затем повтори установку FFmpeg."
+        )
+
+    if progress:
+        progress(f"Стандартная распаковка не сработала. Пробую распаковать через 7-Zip: {seven_zip}")
+
+    completed = subprocess.run(
+        [str(seven_zip), "x", str(archive_path), f"-o{extract_dir}", "-y"],
+        cwd=str(APP_DIR),
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        timeout=180,
+        creationflags=_creation_flags(),
+    )
+    if completed.returncode != 0:
+        raise RuntimeError("7-Zip не смог распаковать архив FFmpeg.\n" + completed.stdout.strip())
+
+
+def _copy_extracted_tool(source: Path, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=target.stem + "-", suffix=target.suffix, dir=str(target.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        shutil.copy2(source, tmp_path)
+        tmp_path.replace(target)
+    finally:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except Exception:
+            pass
+
+
+def _install_ffmpeg_from_extracted_dir(extract_dir: Path) -> None:
+    ffmpeg_source: Path | None = None
+    ffprobe_source: Path | None = None
+
+    for path in extract_dir.rglob("*.exe"):
+        name = path.name.lower()
+        if name == "ffmpeg.exe":
+            ffmpeg_source = path
+        elif name == "ffprobe.exe":
+            ffprobe_source = path
+
+    if not ffmpeg_source:
+        raise RuntimeError("В архиве не найден ffmpeg.exe.")
+
+    _copy_extracted_tool(ffmpeg_source, FFMPEG_EXE_PATH)
+    if ffprobe_source:
+        _copy_extracted_tool(ffprobe_source, FFPROBE_EXE_PATH)
 
 
 def download_ffmpeg(progress: Callable[[str], None] | None = None) -> None:
@@ -187,10 +371,6 @@ def download_ffmpeg(progress: Callable[[str], None] | None = None) -> None:
     if progress:
         progress("Скачиваю FFmpeg release essentials для Windows...")
 
-    req = urllib.request.Request(
-        FFMPEG_ZIP_URL,
-        headers={"User-Agent": "ClipSave_desktop"},
-    )
     fd, tmp_name = tempfile.mkstemp(prefix="ffmpeg-", suffix=".zip", dir=str(APP_DIR))
     os.close(fd)
     tmp_path = Path(tmp_name)
@@ -201,25 +381,21 @@ def download_ffmpeg(progress: Callable[[str], None] | None = None) -> None:
         if tmp_path.stat().st_size < 10 * 1024 * 1024:
             raise RuntimeError("Скачанный архив FFmpeg подозрительно маленький. Установка отменена.")
 
-        ffmpeg_member: str | None = None
-        ffprobe_member: str | None = None
-        with zipfile.ZipFile(tmp_path) as archive:
-            for name in archive.namelist():
-                normalized = name.replace("\\", "/").lower()
-                if normalized.endswith("/bin/ffmpeg.exe"):
-                    ffmpeg_member = name
-                elif normalized.endswith("/bin/ffprobe.exe"):
-                    ffprobe_member = name
+        with tempfile.TemporaryDirectory(prefix="ffmpeg-extract-", dir=str(APP_DIR)) as extract_name:
+            extract_dir = Path(extract_name)
+            try:
+                with zipfile.ZipFile(tmp_path) as archive:
+                    archive.extractall(extract_dir)
+            except (zipfile.BadZipFile, NotImplementedError, RuntimeError) as exc:
+                if progress:
+                    progress(f"Стандартная распаковка ZIP не сработала: {exc}")
+                _extract_archive_with_7zip(tmp_path, extract_dir, progress)
 
-            if not ffmpeg_member:
-                raise RuntimeError("В архиве не найден ffmpeg.exe.")
-
-            _extract_zip_member(archive, ffmpeg_member, FFMPEG_EXE_PATH)
-            if ffprobe_member:
-                _extract_zip_member(archive, ffprobe_member, FFPROBE_EXE_PATH)
+            _install_ffmpeg_from_extracted_dir(extract_dir)
 
         if progress:
-            progress("ffmpeg.exe готов.")
+            version = _run_ffmpeg_version()
+            progress(f"ffmpeg.exe готов. Версия: {version or 'не удалось определить'}")
             if FFPROBE_EXE_PATH.exists():
                 progress("ffprobe.exe готов.")
     finally:
@@ -245,9 +421,58 @@ def find_deno_path() -> str | None:
     return None
 
 
+def _run_deno_version() -> str | None:
+    path = find_deno_path()
+    if not path:
+        return None
+    try:
+        completed = subprocess.run(
+            [path, "--version"],
+            cwd=str(APP_DIR),
+            text=True,
+            capture_output=True,
+            timeout=15,
+            creationflags=_creation_flags(),
+        )
+        if completed.returncode != 0:
+            return None
+        first_line = completed.stdout.strip().splitlines()[0].strip()
+        match = re.search(r"deno\s+([^\s]+)", first_line, flags=re.IGNORECASE)
+        if match:
+            return match.group(1).strip()
+        return first_line or None
+    except Exception:
+        return None
+
+
+def get_latest_deno_version(timeout: int = 15) -> str | None:
+    return _get_github_latest_tag(DENO_GITHUB_API_LATEST, timeout)
+
+
 def check_deno_status() -> DenoStatus:
     path = find_deno_path()
-    return DenoStatus(exists=bool(path), location=path)
+    exists = bool(path)
+    local_version = _run_deno_version()
+    try:
+        latest_version = get_latest_deno_version()
+    except Exception as exc:
+        return DenoStatus(
+            exists=exists,
+            location=path,
+            local_version=local_version,
+            latest_version=None,
+            update_available=False,
+            error=str(exc),
+        )
+
+    update_available = exists and not _versions_match(local_version, latest_version)
+    return DenoStatus(
+        exists=exists,
+        location=path,
+        local_version=local_version,
+        latest_version=latest_version,
+        update_available=update_available,
+    )
 
 
 def download_deno(progress: Callable[[str], None] | None = None) -> None:
@@ -256,10 +481,6 @@ def download_deno(progress: Callable[[str], None] | None = None) -> None:
     if progress:
         progress("Скачиваю Deno runtime для Windows...")
 
-    req = urllib.request.Request(
-        DENO_ZIP_URL,
-        headers={"User-Agent": "ClipSave_desktop"},
-    )
     fd, tmp_name = tempfile.mkstemp(prefix="deno-", suffix=".zip", dir=str(APP_DIR))
     os.close(fd)
     tmp_path = Path(tmp_name)
@@ -284,7 +505,8 @@ def download_deno(progress: Callable[[str], None] | None = None) -> None:
             _extract_zip_member(archive, deno_member, DENO_EXE_PATH)
 
         if progress:
-            progress("deno.exe готов.")
+            version = _run_deno_version()
+            progress(f"deno.exe готов. Версия: {version or 'не удалось определить'}")
     finally:
         try:
             if tmp_path.exists():
