@@ -1,4 +1,3 @@
-````markdown
 # ClipSave_desktop
 
 ClipSave — приложение для Windows 11, которое скачивает видео, аудио, обложки и русские субтитры через `yt-dlp`.
@@ -85,4 +84,3 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 ```
 
 Готовый файл появится в `dist\ClipSave_desktop.exe`.
-````
