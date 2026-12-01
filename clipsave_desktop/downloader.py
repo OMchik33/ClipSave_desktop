@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from .app_paths import APP_DIR, COOKIES_PATH, FFMPEG_EXE_PATH, FFPROBE_EXE_PATH, YTDLP_EXE_PATH
+from .app_paths import APP_DIR, FFMPEG_EXE_PATH, FFPROBE_EXE_PATH, YTDLP_EXE_PATH
 from .rules import FormatAttempt, get_attempts
 from .ytdlp_manager import find_deno_path, find_ffmpeg_location
 
@@ -18,7 +18,23 @@ class DownloadError(RuntimeError):
     pass
 
 
+class FormatsExhausted(DownloadError):
+    pass
+
+
 PROGRESS_PREFIX = "__CLIPSAVE_PROGRESS__:"
+
+# Apply these rules before yt-dlp expands the output filename template.
+_TITLE_QUOTES = r"[\"«»“”„‟‘’‚‛＂]"
+_TITLE_UNSAFE = (
+    r"[<>:/\\|?*\x00-\x1f\x7f-\x9f"
+    r"\U0001F000-\U0001FAFF\u2600-\u27BF"
+    r"\u2300-\u23FF\u2B00-\u2BFF"
+    r"\u200D\uFE0E\uFE0F\U000E0020-\U000E007F"
+    r"\u00A9\u00AE\u203C\u2049\u2122\u2139\u3030\u303D\u3297\u3299]"
+    r"|[0-9#*]\uFE0F?\u20E3"
+)
+
 
 
 def _emit_percent(progress: Callable[[str], None], percent: int, label: str = "") -> None:
@@ -33,30 +49,19 @@ class DownloadRequest:
     mode: str
     download_dir: Path
     max_height: int
-    use_cookies: bool = True
+    cookies_file: str = ""
     convert_video_to_mp4: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class AnalysisResult:
-    url: str
-    title: str
-    duration_string: str
-    webpage_url: str
-    heights: list[int]
-
-    @property
-    def max_height(self) -> int:
-        return max(self.heights) if self.heights else 0
 
 
 def _creation_flags() -> int:
     return subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 
 
-def _add_common_options(cmd: list[str], use_cookies: bool) -> list[str]:
-    if use_cookies and COOKIES_PATH.exists():
-        cmd += ["--cookies", str(COOKIES_PATH)]
+def _add_common_options(cmd: list[str], cookies_file: str) -> list[str]:
+    if cookies_file:
+        if not Path(cookies_file).is_file():
+            raise DownloadError("Выбранный файл cookies не найден.")
+        cmd += ["--cookies", cookies_file]
 
     ffmpeg_location = find_ffmpeg_location()
     if ffmpeg_location:
@@ -76,17 +81,24 @@ def _base_command(request: DownloadRequest) -> list[str]:
     request.download_dir.mkdir(parents=True, exist_ok=True)
     cmd = [
         str(YTDLP_EXE_PATH),
-        "--newline",
+        "--encoding", "utf-8",
+        "--newline", "--progress",
         "--no-playlist",
-        "--restrict-filenames",
-        "--windows-filenames",
+        "--no-restrict-filenames",
+        "--no-windows-filenames",
+        "--replace-in-metadata", "title", _TITLE_QUOTES, "''",
+        "--replace-in-metadata", "title", _TITLE_UNSAFE, "",
+        "--replace-in-metadata", "title", r"[ .]+$", "",
+        "--replace-in-metadata", "title", r"^$", "Без названия",
+        "--replace-in-metadata", "title",
+        r"(?i)^(CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³])(?=\.|$)", r"_\1",
         "--paths",
         str(request.download_dir),
         "--output",
-        "%(title).180s [%(id)s].%(ext)s",
+        "%(title)s.%(ext)s",
     ]
 
-    return _add_common_options(cmd, request.use_cookies)
+    return _add_common_options(cmd, request.cookies_file)
 
 
 def _parse_ytdlp_download_percent(line: str) -> int | None:
@@ -109,6 +121,7 @@ def _run_command(
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
+        encoding="utf-8", errors="replace",
         bufsize=1,
         creationflags=_creation_flags(),
     )
@@ -127,18 +140,6 @@ def _run_command(
     return process.wait(), "\n".join(output_lines)
 
 
-def _run_json_command(cmd: list[str]) -> tuple[int, str, str]:
-    process = subprocess.run(
-        cmd,
-        cwd=str(APP_DIR),
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        creationflags=_creation_flags(),
-    )
-    return process.returncode, process.stdout, process.stderr
-
-
 def _run_with_attempts(
     request: DownloadRequest,
     attempts: list[FormatAttempt],
@@ -148,6 +149,9 @@ def _run_with_attempts(
     for attempt in attempts:
         progress(f"Пробую формат: {attempt.label}")
         cmd = _base_command(request) + ["--format", attempt.format_selector]
+
+        if request.mode == "video" and request.convert_video_to_mp4:
+            cmd += ["--no-simulate", "--print", "after_move:__CLIPSAVE_FILE__%(filepath)s"]
 
         if request.mode == "audio":
             cmd += ["--extract-audio", "--audio-format", "mp3", "--audio-quality", "0"]
@@ -167,7 +171,7 @@ def _run_with_attempts(
 
         progress(f"Попытка не удалась: {attempt.label}")
 
-    raise DownloadError(_short_error(last_output) or "Все попытки скачивания завершились ошибкой.")
+    raise FormatsExhausted(_short_error(last_output) or "Все попытки скачивания завершились ошибкой.")
 
 
 
@@ -216,6 +220,9 @@ def _extract_downloaded_file_path(output: str) -> Path | None:
     final_path: Path | None = None
 
     for line in output.splitlines():
+        if line.startswith("__CLIPSAVE_FILE__"):
+            final_path = Path(line.removeprefix("__CLIPSAVE_FILE__"))
+            continue
         if "Merging formats into" in line:
             quoted = _extract_quoted_path(line)
             if quoted:
@@ -463,8 +470,19 @@ def _short_error(output: str) -> str:
 
 
 def download_media(request: DownloadRequest, progress: Callable[[str], None]) -> None:
-    if request.mode not in {"video", "audio", "thumbnail"}:
+    if request.mode not in {"video", "audio", "thumbnail", "subtitles"}:
         raise DownloadError(f"Неизвестный режим: {request.mode}")
+
+    if request.mode == "subtitles":
+        cmd = _base_command(request) + [
+            "--skip-download", "--write-subs", "--write-auto-subs",
+            "--sub-langs", "ru,ru-orig", "--sub-format", "srt/vtt/best", request.url,
+        ]
+        code, output = _run_command(cmd, progress)
+        if code or "no subtitles" in output.lower():
+            raise DownloadError(_short_error(output) if code else "Русские субтитры недоступны.")
+        progress("Русские субтитры скачаны.")
+        return
 
     if request.mode == "thumbnail":
         cmd = _base_command(request) + [
@@ -484,71 +502,7 @@ def download_media(request: DownloadRequest, progress: Callable[[str], None]) ->
     _run_with_attempts(request, attempts, progress)
 
 
-def _extract_heights(info: dict) -> list[int]:
-    heights: set[int] = set()
-    formats = info.get("formats") or []
-    if not isinstance(formats, list):
-        return []
-
-    for item in formats:
-        if not isinstance(item, dict):
-            continue
-        height = item.get("height")
-        vcodec = str(item.get("vcodec") or "").lower()
-        if vcodec == "none":
-            continue
-        if isinstance(height, int) and height > 0:
-            heights.add(height)
-
-    return sorted(heights, reverse=True)
-
-
-def analyze_url(url: str, use_cookies: bool, progress: Callable[[str], None]) -> AnalysisResult:
-    if not YTDLP_EXE_PATH.exists():
-        raise DownloadError("Не найден yt-dlp.exe рядом с приложением.")
-
-    progress("Анализирую доступные форматы...")
-    cmd = [
-        str(YTDLP_EXE_PATH),
-        "--no-playlist",
-        "--dump-single-json",
-        "--skip-download",
-    ]
-    cmd = _add_common_options(cmd, use_cookies)
-    cmd.append(url)
-
-    code, stdout, stderr = _run_json_command(cmd)
-    if stderr.strip():
-        for line in stderr.splitlines():
-            if line.strip():
-                progress(line.strip())
-
-    if code != 0:
-        raise DownloadError(_short_error(stderr or stdout) or "Не удалось проанализировать ссылку.")
-
-    try:
-        info = json.loads(stdout)
-    except json.JSONDecodeError as exc:
-        raise DownloadError(f"yt-dlp вернул некорректный JSON при анализе: {exc}") from exc
-
-    title = str(info.get("title") or "Без названия")
-    duration_string = str(info.get("duration_string") or "неизвестно")
-    webpage_url = str(info.get("webpage_url") or url)
-    heights = _extract_heights(info)
-
-    progress(title)
-    progress(f"Длительность: {duration_string}")
-    progress(webpage_url)
-    if heights:
-        progress("Доступные разрешения: " + ", ".join(f"{height}p" for height in heights))
-        progress(f"Выбрано максимальное доступное качество: {heights[0]}p")
-    else:
-        progress("Не удалось определить список разрешений. Будет использована настройка без ограничения качества.")
-
-    return AnalysisResult(
-        url=url,
-        title=title,
-        duration_string=duration_string,
-        webpage_url=webpage_url,
-        heights=heights,
-    )
+def title_command(url: str, cookies_file: str) -> list[str]:
+    cmd = [str(YTDLP_EXE_PATH), "--no-playlist", "--encoding", "utf-8",
+           "--skip-download", "--ignore-no-formats-error", "--print", "%(title)s"]
+    return _add_common_options(cmd, cookies_file) + [url]

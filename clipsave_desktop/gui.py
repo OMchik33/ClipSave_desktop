@@ -1,16 +1,16 @@
 from __future__ import annotations
 
+from dataclasses import replace
 import traceback
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QThread, Signal, Slot, Qt
+from PySide6.QtCore import QObject, QThread, Signal, Slot, Qt, QTimer, QProcess
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
     QFileDialog,
-    QGridLayout,
-    QGroupBox,
+    QTabWidget, QToolButton, QMenu, QTreeWidget, QTreeWidgetItem, QHeaderView,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -23,8 +23,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .app_paths import APP_NAME, COOKIES_PATH, RULES_PATH, YTDLP_EXE_PATH
-from .downloader import AnalysisResult, DownloadRequest, analyze_url, download_media
+from .app_paths import APP_NAME, YTDLP_EXE_PATH
+from .downloader import FormatsExhausted, DownloadRequest, title_command, download_media
 from .settings import AppSettings, load_settings, save_settings
 from .ytdlp_manager import (
     check_deno_status,
@@ -45,20 +45,16 @@ class JobWorker(QObject):
     message = Signal(str)
     failed = Signal(str)
     finished = Signal()
-    analysis_finished = Signal(object)
 
     def __init__(
         self,
         job: str,
         request: DownloadRequest | None = None,
-        url: str | None = None,
-        use_cookies: bool = True,
     ):
         super().__init__()
         self.job = job
         self.request = request
-        self.url = url
-        self.use_cookies = use_cookies
+        self.can_retry = False
 
     @Slot()
     def run(self) -> None:
@@ -69,11 +65,6 @@ class JobWorker(QObject):
                 download_ffmpeg(self.message.emit)
             elif self.job == "download_deno":
                 download_deno(self.message.emit)
-            elif self.job == "analyze":
-                if not self.url:
-                    raise RuntimeError("Не указана ссылка.")
-                result = analyze_url(self.url, self.use_cookies, self.message.emit)
-                self.analysis_finished.emit(result)
             elif self.job == "download":
                 if not self.request:
                     raise RuntimeError("Не переданы параметры скачивания.")
@@ -82,6 +73,7 @@ class JobWorker(QObject):
                 raise RuntimeError(f"Неизвестная задача: {self.job}")
             self.finished.emit()
         except Exception as exc:
+            self.can_retry = isinstance(exc, FormatsExhausted)
             details = "".join(traceback.format_exception_only(type(exc), exc)).strip()
             self.failed.emit(details)
 
@@ -92,140 +84,357 @@ class MainWindow(QMainWindow):
         self.settings: AppSettings = load_settings()
         self.thread: QThread | None = None
         self.worker: JobWorker | None = None
-        self.analysis_result: AnalysisResult | None = None
+        self.batch_active = False
+        self.title_process = None
+        self.titles = {}
+        self.states = {}
+        self.urls = []
 
         self.setWindowTitle(APP_NAME)
-        self.resize(980, 700)
+        self.resize(540, 610)
         self._build_ui()
-        self._load_state_to_ui()
         self._refresh_status()
-        self._check_tools_on_start()
+        QTimer.singleShot(0, self._check_tools_on_start)
 
     def _build_ui(self) -> None:
-        root = QWidget(self)
-        layout = QVBoxLayout(root)
+        tabs = QTabWidget()
+        tabs.setStyleSheet("""
+            QTabBar::tab { padding: 8px 16px; font-size: 15px; border: 0; border-bottom: 3px solid transparent; }
+            QTabBar::tab:selected { font-weight: bold; border-bottom: 3px solid #2878d8; }
+            QLabel[heading="true"] { font-size: 19px; font-weight: bold; }
+            QProgressBar {
+                background: #e8eef5; border: 1px solid #8b9db2; border-radius: 5px;
+                text-align: center; color: #10253a; font-weight: bold;
+            }
+            QProgressBar::chunk { background: #78baff; border-radius: 4px; }
+            QProgressBar#conversion::chunk { background: #73d4ac; }
+        """)
+        self.setCentralWidget(tabs)
+        main, settings = QWidget(), QWidget()
+        tabs.addTab(main, "Основная")
+        tabs.addTab(settings, "Настройки")
+        page = QVBoxLayout(main)
+        options = QVBoxLayout(settings)
+        for layout in (page, options):
+            layout.setContentsMargins(18, 16, 18, 16)
+            layout.setSpacing(10)
 
-        header = QLabel("ClipSave Desktop")
-        header.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        header.setStyleSheet("font-size: 22px; font-weight: 700; margin: 8px 0;")
-        layout.addWidget(header)
-
-        url_box = QGroupBox("Ссылка")
-        url_layout = QGridLayout(url_box)
-        self.url_input = QLineEdit()
-        self.url_input.setPlaceholderText("Вставь ссылку на видео")
-        self.url_input.textChanged.connect(self._url_changed)
-        self.analyze_button = QPushButton("Анализировать форматы")
-        self.analyze_button.setToolTip("Получить список доступных разрешений и выбрать максимальное качество для скачивания.")
-        self.analyze_button.clicked.connect(self.analyze_clicked)
-        url_layout.addWidget(self.url_input, 0, 0)
-        url_layout.addWidget(self.analyze_button, 0, 1)
-        layout.addWidget(url_box)
-
-        settings_box = QGroupBox("Настройки")
-        settings_layout = QGridLayout(settings_box)
-
-        self.download_dir_input = QLineEdit()
-        self.browse_button = QPushButton("Выбрать папку")
-        self.browse_button.clicked.connect(self.choose_download_dir)
-
-        self.quality_combo = QComboBox()
-        self.quality_combo.setToolTip(
-            "После анализа здесь появятся реальные доступные разрешения для текущей ссылки. "
-            "При скачивании видео будет использовано выбранное ограничение качества."
-        )
-        self.cookies_checkbox = QCheckBox("Использовать cookies.txt рядом с EXE")
-        self.convert_mp4_checkbox = QCheckBox("После скачивания перекодировать видео в MP4 формат")
-        self.convert_mp4_checkbox.setToolTip(
-            "Если итоговое видео не является совместимым MP4 H.264/AAC, приложение перекодирует его через ffmpeg. "
-            "Это дольше, но повышает совместимость с плеерами, телефонами, Telegram и видеоредакторами."
-        )
-        self.analysis_label = QLabel("Форматы ещё не анализировались. Можно скачать сразу или сначала нажать «Анализировать форматы».")
-        self.analysis_label.setWordWrap(True)
-
-        settings_layout.addWidget(QLabel("Папка скачивания:"), 0, 0)
-        settings_layout.addWidget(self.download_dir_input, 0, 1)
-        settings_layout.addWidget(self.browse_button, 0, 2)
-        settings_layout.addWidget(QLabel("Качество видео:"), 1, 0)
-        settings_layout.addWidget(self.quality_combo, 1, 1)
-        settings_layout.addWidget(self.cookies_checkbox, 2, 1)
-        settings_layout.addWidget(self.convert_mp4_checkbox, 3, 1)
-        settings_layout.addWidget(self.analysis_label, 4, 1, 1, 2)
-        layout.addWidget(settings_box)
-
-        actions = QHBoxLayout()
-        self.video_button = QPushButton("Скачать видео")
-        self.audio_button = QPushButton("Скачать MP3")
-        self.thumb_button = QPushButton("Скачать обложку")
-        self.ytdlp_button = QPushButton("Проверить / скачать yt-dlp.exe")
-        self.ffmpeg_button = QPushButton("Проверить / скачать ffmpeg.exe")
-        self.deno_button = QPushButton("Проверить / скачать deno.exe")
-        self.video_button.clicked.connect(lambda: self.download_clicked("video"))
-        self.audio_button.clicked.connect(lambda: self.download_clicked("audio"))
-        self.thumb_button.clicked.connect(lambda: self.download_clicked("thumbnail"))
-        self.ytdlp_button.clicked.connect(self.update_ytdlp_clicked)
-        self.ffmpeg_button.clicked.connect(self.download_ffmpeg_clicked)
-        self.deno_button.clicked.connect(self.download_deno_clicked)
-        actions.addWidget(self.video_button)
-        actions.addWidget(self.audio_button)
-        actions.addWidget(self.thumb_button)
-        actions.addWidget(self.ytdlp_button)
-        actions.addWidget(self.ffmpeg_button)
-        actions.addWidget(self.deno_button)
-        layout.addLayout(actions)
-
-        self.status_label = QLabel()
-        self.status_label.setWordWrap(True)
-        layout.addWidget(self.status_label)
-
+        page.addWidget(self._heading("Ссылки на видео"))
+        self.url_input = QPlainTextEdit()
+        self.url_input.setPlaceholderText("Вставьте ссылки — по одной на строку")
+        self.url_input.setMaximumHeight(85)
+        page.addWidget(self.url_input)
+        self.input_timer = QTimer(self)
+        self.input_timer.setSingleShot(True)
+        self.input_timer.setInterval(400)
+        self.input_timer.timeout.connect(self._sync_urls)
+        self.url_input.textChanged.connect(self.input_timer.start)
+        self.queue_label = self._heading("Очередь · 0")
+        page.addWidget(self.queue_label)
+        self.rows = QTreeWidget()
+        self.rows.setHeaderLabels(["Название", "Состояние"])
+        self.rows.setRootIsDecorated(False)
+        self.rows.header().setStretchLastSection(False)
+        self.rows.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.rows.header().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        page.addWidget(self.rows, 1)
+        self.download_button = QToolButton()
+        self.download_button.setText("Скачать видео")
+        self.download_button.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        self.download_button.setStyleSheet("QToolButton {background:#1467c5;color:white;padding:8px 20px 8px 12px;border-radius:4px;} QToolButton:disabled {background:#66788b;}")
+        menu = QMenu(self.download_button)
+        for mode, label in (("audio","Скачать MP3"),("thumbnail","Скачать обложку"),("subtitles","Скачать русские субтитры")):
+            menu.addAction(label).triggered.connect(lambda checked=False, m=mode: self.download_clicked(m))
+        self.download_button.setMenu(menu)
+        self.download_button.clicked.connect(lambda: self.download_clicked("video"))
+        page.addWidget(self.download_button, 0, Qt.AlignmentFlag.AlignLeft)
+        page.addWidget(self._heading("Общий прогресс"))
         self.progress = QProgressBar()
-        self.progress.setRange(0, 100)
         self.progress.setValue(0)
-        self.progress.setFormat("Ожидание")
-        layout.addWidget(self.progress)
-
+        self.progress.setFixedHeight(25)
+        self.progress.setFormat("Скачивание · %p%")
+        page.addWidget(self.progress)
+        self.conversion = QProgressBar()
+        self.conversion.setObjectName("conversion")
+        self.conversion.setFixedHeight(25)
+        self.conversion.setValue(0)
+        self.conversion.setFormat("Перекодирование в MP4 · ожидание")
+        page.addWidget(self.conversion)
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
-        self.log.setPlaceholderText("Здесь будет журнал работы...")
-        layout.addWidget(self.log, stretch=1)
+        self.log.setMaximumHeight(145)
+        self._disclosure(page, "Журнал работы", self.log)
 
-        self.setCentralWidget(root)
-
-    def _fill_default_quality_combo(self) -> None:
-        self.quality_combo.blockSignals(True)
-        self.quality_combo.clear()
+        self.folder = QLineEdit(self.settings.download_dir)
+        self.folder.setReadOnly(True)
+        self._field(options, "Папка скачивания", self.folder, self.choose_download_dir)
+        self.quality_combo = QComboBox()
+        values = sorted({360, 480, 720, 1080, 1440, 2160, self.settings.max_height} - {0})
+        for value in values:
+            self.quality_combo.addItem(f"До {value}p", value)
         self.quality_combo.addItem("Без ограничения", 0)
-        self.quality_combo.addItem("720p", 720)
-        self.quality_combo.addItem("1080p", 1080)
-        self.quality_combo.addItem("1440p", 1440)
-        self.quality_combo.addItem("2160p", 2160)
-        for index in range(self.quality_combo.count()):
-            if self.quality_combo.itemData(index) == self.settings.max_height:
-                self.quality_combo.setCurrentIndex(index)
-                break
-        self.quality_combo.blockSignals(False)
+        self.quality_combo.setCurrentIndex(self.quality_combo.findData(self.settings.max_height))
+        options.addWidget(self._heading("Максимальное качество"))
+        options.addWidget(self.quality_combo)
+        self.quality_combo.currentIndexChanged.connect(self._save_ui_to_settings)
+        self.cookies = QLineEdit(self.settings.cookies_file)
+        self.cookies.setPlaceholderText("Файл не выбран")
+        self.cookies.setClearButtonEnabled(True)
+        self._field(options, "Файл cookies", self.cookies, self.choose_cookies)
+        self.cookies.editingFinished.connect(self._save_ui_to_settings)
+        self.convert = QCheckBox("Перекодировать в MP4")
+        self.convert.setChecked(self.settings.convert_video_to_mp4)
+        self.convert.toggled.connect(self._save_ui_to_settings)
+        options.addWidget(self.convert)
+        tools = QWidget()
+        box = QVBoxLayout(tools)
+        self.status_label = QLabel()
+        self.status_label.setWordWrap(True)
+        box.addWidget(self.status_label)
+        self.tools_buttons = []
+        for name, action in (("yt-dlp",self.update_ytdlp_clicked),("FFmpeg",self.download_ffmpeg_clicked),("Deno",self.download_deno_clicked)):
+            btn = QPushButton(f"Проверить / скачать {name}")
+            btn.clicked.connect(action)
+            box.addWidget(btn)
+            self.tools_buttons.append(btn)
+        self._disclosure(options, "Служебные компоненты", tools)
+        options.addStretch()
+        self.options_page = settings
 
-    def _load_state_to_ui(self) -> None:
-        self.download_dir_input.setText(self.settings.download_dir)
-        self.cookies_checkbox.setChecked(self.settings.use_cookies)
-        self.convert_mp4_checkbox.setChecked(self.settings.convert_video_to_mp4)
-        self._fill_default_quality_combo()
+    def _heading(self, text):
+        label = QLabel(text)
+        label.setProperty("heading", True)
+        return label
 
-    def _save_ui_to_settings(self) -> None:
-        self.settings.download_dir = self.download_dir_input.text().strip()
-        self.settings.max_height = int(self.quality_combo.currentData() or 0)
-        self.settings.use_cookies = self.cookies_checkbox.isChecked()
-        self.settings.convert_video_to_mp4 = self.convert_mp4_checkbox.isChecked()
+    def _field(self, layout, label, field, slot):
+        layout.addWidget(self._heading(label))
+        row = QHBoxLayout()
+        row.addWidget(field)
+        button = QPushButton("Обзор…")
+        button.clicked.connect(slot)
+        row.addWidget(button)
+        layout.addLayout(row)
+
+    def _disclosure(self, layout, label, widget):
+        button = QToolButton()
+        button.setText(label)
+        button.setStyleSheet("QToolButton { border: 0; padding: 4px 0; font-size: 15px; font-weight: bold; }")
+        button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        button.setArrowType(Qt.ArrowType.RightArrow)
+        button.setCheckable(True)
+        widget.hide()
+        button.toggled.connect(widget.setVisible)
+        button.toggled.connect(lambda on: button.setArrowType(Qt.ArrowType.DownArrow if on else Qt.ArrowType.RightArrow))
+        layout.addWidget(button)
+        layout.addWidget(widget)
+
+    def _save_ui_to_settings(self):
+        self.settings.download_dir = self.folder.text()
+        self.settings.max_height = self.quality_combo.currentData()
+        self.settings.cookies_file = self.cookies.text().strip()
+        self.settings.convert_video_to_mp4 = self.convert.isChecked()
         save_settings(self.settings)
 
-    def _refresh_status(self) -> None:
-        cookies = "найден" if COOKIES_PATH.exists() else "не найден"
-        ytdlp = "найден" if YTDLP_EXE_PATH.exists() else "не найден"
-        ffmpeg = "найден" if find_ffmpeg_location() else "не найден"
-        deno = "найден" if find_deno_path() else "не найден"
-        self.status_label.setText(
-            f"yt-dlp.exe: {ytdlp} | cookies.txt: {cookies} | ffmpeg: {ffmpeg} | deno: {deno} | правила: {RULES_PATH.name}"
-        )
+    def choose_download_dir(self):
+        folder = QFileDialog.getExistingDirectory(self, "Папка скачивания", self.folder.text())
+        if folder:
+            self.folder.setText(folder)
+            self._save_ui_to_settings()
+
+    def choose_cookies(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Файл cookies", self.cookies.text(), "Текстовые файлы (*.txt);;Все файлы (*)")
+        if path:
+            self.cookies.setText(path)
+            self._save_ui_to_settings()
+
+    def _refresh_status(self):
+        parts = [f"{name} — {'найден' if present else 'не найден'}" for name, present in
+                 (("yt-dlp", YTDLP_EXE_PATH.exists()), ("FFmpeg", find_ffmpeg_location()), ("Deno", find_deno_path()))]
+        self.status_label.setText("   ".join(parts))
+
+    def _sync_urls(self):
+        urls = list(dict.fromkeys(s.strip() for s in self.url_input.toPlainText().splitlines() if s.strip()))
+        self.urls = urls
+        self.rows.clear()
+        self.items = {}
+        for url in urls:
+            item = QTreeWidgetItem([self.titles.get(url) or url, self.states.get(url, "В очереди")])
+            item.setToolTip(0, url)
+            self.rows.addTopLevelItem(item)
+            self.items[url] = item
+        self.queue_label.setText(f"Очередь · {len(urls)}")
+        self._next_title()
+
+    def _next_title(self):
+        if self.title_process or self.batch_active or self.thread or not YTDLP_EXE_PATH.is_file():
+            return
+        url = next((u for u in self.urls if u not in self.titles and u.startswith(("https://","http://"))), None)
+        if not url:
+            return
+        self.titles[url] = ""
+        try:
+            cmd = title_command(url, self.cookies.text().strip())
+        except Exception as exc:
+            self.log.appendPlainText(str(exc))
+            QTimer.singleShot(0, self._next_title)
+            return
+        proc = QProcess(self)
+        self.title_process = proc
+        self.title_url = url
+        def finished(*args):
+            if self.title_process is not proc:
+                return
+            value = bytes(proc.readAllStandardOutput()).decode("utf-8","replace").strip()
+            if proc.exitCode() == 0 and value:
+                self.titles[url] = value.splitlines()[-1]
+                if url in self.items:
+                    self.items[url].setText(0, self.titles[url])
+            if not self.titles.get(url):
+                self.log.appendPlainText(f"Название получить не удалось: {url}")
+            self.title_process = None
+            proc.deleteLater()
+            self._next_title()
+        proc.finished.connect(finished)
+        proc.errorOccurred.connect(lambda error: finished() if error == QProcess.ProcessError.FailedToStart else None)
+        timeout = QTimer(proc)
+        timeout.setSingleShot(True)
+        timeout.timeout.connect(proc.kill)
+        timeout.start(30000)
+        proc.start(cmd[0], cmd[1:])
+
+    def _state(self, url, value):
+        self.states[url] = value
+        self.items[url].setText(1, value)
+
+    def download_clicked(self, mode):
+        if self.thread or self.batch_active:
+            return
+        self.input_timer.stop()
+        self._sync_urls()
+        if not self.urls or any(not u.startswith(("http://","https://")) for u in self.urls):
+            QMessageBox.warning(self, "Ссылки", "Введите по одной ссылке HTTP или HTTPS на строку.")
+            return
+        self._save_ui_to_settings()
+        if self.title_process:
+            proc, self.title_process = self.title_process, None
+            self.titles.pop(self.title_url, None)
+            proc.kill()
+            proc.waitForFinished(2000)
+            proc.deleteLater()
+        self.pending = [DownloadRequest(url, mode, Path(self.settings.download_dir), self.settings.max_height,
+                        self.settings.cookies_file, self.settings.convert_video_to_mp4) for url in self.urls]
+        self.batch_active = True
+        self.retry_requests = []
+        self.total = len(self.pending)
+        self.completed = 0
+        self.progress.setValue(0)
+        for url in self.urls:
+            self._state(url, "В очереди")
+        self._set_busy(True)
+        self._advance()
+
+    def _advance(self):
+        if not self.pending:
+            retries, self.retry_requests = self.retry_requests, []
+            for req in retries:
+                title = self.titles.get(req.url) or req.url
+                if QMessageBox.question(self, "Повторить без ограничения качества?",
+                    f"{title}\n\nНе удалось скачать видео до {req.max_height}p. Повторить без ограничения качества для этого ролика?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
+                    self.pending.append(replace(req, max_height=0))
+                    self.total += 1
+            if self.pending:
+                self.progress.setValue(self.completed * 100 // self.total)
+        if not self.pending:
+            self.batch_active = False
+            self.progress.setValue(100)
+            errors = sum(self.states.get(u) == "Ошибка" for u in self.urls)
+            self.progress.setFormat(f"Обработка завершена · успешно {len(self.urls)-errors} из {len(self.urls)}")
+            self._set_busy(False)
+            self._next_title()
+            return
+        req = self.pending.pop(0)
+        self.is_converting = False
+        self.conversion.setValue(0)
+        self.conversion.setFormat("Перекодирование в MP4 · ожидание" if req.mode == "video" and req.convert_video_to_mp4
+                                  else "Перекодирование в MP4 · не используется")
+        self.progress.setFormat(f"Скачивание · {self.completed + 1} из {self.total} · %p%")
+        self._state(req.url, "Скачивание…")
+        self.log.appendPlainText(self.titles.get(req.url) or req.url)
+        self._start_worker(JobWorker("download", request=req))
+
+    def _set_busy(self, busy):
+        for widget in (self.download_button, self.url_input, self.options_page):
+            widget.setEnabled(not busy)
+
+    def _append_log(self, text):
+        if text.startswith(PROGRESS_PREFIX):
+            payload = text[len(PROGRESS_PREFIX):]
+            raw, _, label = payload.partition(":")
+            percent = int(raw)
+            if self.batch_active and self.worker and self.worker.request:
+                self._state(self.worker.request.url, f"{label} · {percent}%")
+                if label == "Перекодирование MP4":
+                    self.is_converting = True
+                    self.conversion.setFormat("Перекодирование в MP4 · %p%")
+                    self.conversion.setValue(percent)
+                    self.progress.setValue((self.completed + 1) * 100 // self.total)
+                    return
+                self.progress.setValue(max(self.progress.value(), (self.completed * 100 + percent) // self.total))
+                self.progress.setFormat(f"Скачивание · {self.completed + 1} из {self.total} · %p%")
+            else:
+                self.progress.setValue(percent)
+            return
+        self.log.appendPlainText(text)
+
+    def _worker_failed(self, error):
+        self.log.appendPlainText(f"Ошибка: {error}")
+        if self.batch_active:
+            req = self.worker.request
+            if self.is_converting:
+                self.conversion.setFormat("Перекодирование в MP4 · ошибка")
+            self._state(req.url, "Ошибка")
+            self.items[req.url].setToolTip(1, error)
+            if req.mode == "video" and req.max_height and self.worker.can_retry:
+                self.retry_requests.append(req)
+        else:
+            QMessageBox.warning(self, "Ошибка", error)
+
+    def _worker_finished(self):
+        if self.batch_active:
+            req = self.worker.request
+            if req.mode == "video" and req.convert_video_to_mp4 and not self.is_converting:
+                self.conversion.setFormat("Перекодирование в MP4 · пропущено")
+            self._state(req.url, "Готово")
+        self.log.appendPlainText("Задача завершена.")
+
+    def _thread_finished(self):
+        job = self.worker.job
+        self.thread.deleteLater()
+        self.thread = None
+        self.worker = None
+        if self.batch_active:
+            self.completed += 1
+            self._advance()
+        else:
+            self._set_busy(False)
+            self._refresh_status()
+            if job.startswith("download_"):
+                self._check_tools_on_start()
+            self._next_title()
+
+    def closeEvent(self, event):
+        if self.thread or self.batch_active:
+            QMessageBox.information(self, "ClipSave", "Дождитесь окончания текущей задачи.")
+            event.ignore()
+            return
+        if self.title_process:
+            proc, self.title_process = self.title_process, None
+            self.titles.pop(self.title_url, None)
+            proc.kill()
+            proc.waitForFinished(2000)
+        super().closeEvent(event)
+
 
     def _check_tools_on_start(self) -> None:
         if not YTDLP_EXE_PATH.exists():
@@ -272,53 +481,6 @@ class MainWindow(QMainWindow):
             if answer == QMessageBox.StandardButton.Yes:
                 self._start_worker(JobWorker("download_deno"))
 
-    def choose_download_dir(self) -> None:
-        folder = QFileDialog.getExistingDirectory(self, "Выбери папку скачивания", self.download_dir_input.text())
-        if folder:
-            self.download_dir_input.setText(folder)
-            self._save_ui_to_settings()
-
-    def _append_log(self, text: str) -> None:
-        if text.startswith(PROGRESS_PREFIX):
-            payload = text[len(PROGRESS_PREFIX):]
-            raw_percent, _, label = payload.partition(":")
-            try:
-                percent = int(raw_percent)
-            except ValueError:
-                return
-            percent = max(0, min(100, percent))
-            self.progress.setRange(0, 100)
-            self.progress.setValue(percent)
-            self.progress.setFormat(f"{label or 'Прогресс'}: {percent}%")
-            return
-
-        self.log.appendPlainText(text)
-
-    def _set_busy(self, busy: bool) -> None:
-        for widget in [
-            self.analyze_button,
-            self.video_button,
-            self.audio_button,
-            self.thumb_button,
-            self.ytdlp_button,
-            self.ffmpeg_button,
-            self.deno_button,
-            self.browse_button,
-            self.cookies_checkbox,
-            self.convert_mp4_checkbox,
-            self.quality_combo,
-            self.download_dir_input,
-            self.url_input,
-        ]:
-            widget.setEnabled(not busy)
-        self.progress.setRange(0, 100)
-        if busy:
-            self.progress.setValue(0)
-            self.progress.setFormat("Запуск задачи...")
-        else:
-            self.progress.setValue(0)
-            self.progress.setFormat("Ожидание")
-
     def _start_worker(self, worker: JobWorker) -> None:
         if self.thread is not None:
             QMessageBox.warning(self, "Задача уже выполняется", "Дождись завершения текущей задачи.")
@@ -331,86 +493,13 @@ class MainWindow(QMainWindow):
         self.worker.message.connect(self._append_log)
         self.worker.failed.connect(self._worker_failed)
         self.worker.finished.connect(self._worker_finished)
-        self.worker.analysis_finished.connect(self._analysis_finished)
+        self.worker.failed.connect(self.worker.deleteLater)
+        self.worker.finished.connect(self.worker.deleteLater)
         self.worker.failed.connect(self.thread.quit)
         self.worker.finished.connect(self.thread.quit)
         self.thread.finished.connect(self._thread_finished)
         self._set_busy(True)
         self.thread.start()
-
-    def _worker_failed(self, error: str) -> None:
-        self._append_log(f"ОШИБКА: {error}")
-        QMessageBox.critical(self, "Ошибка", error)
-
-    def _worker_finished(self) -> None:
-        self._append_log("Задача завершена.")
-
-    def _thread_finished(self) -> None:
-        finished_job = self.worker.job if self.worker else None
-        self.thread = None
-        self.worker = None
-        self._set_busy(False)
-        self._refresh_status()
-        if finished_job in {"download_ytdlp", "download_ffmpeg", "download_deno"}:
-            self._check_tools_on_start()
-
-    def _url_changed(self, text: str) -> None:
-        if self.analysis_result and text.strip() != self.analysis_result.url:
-            self.analysis_result = None
-            self._fill_default_quality_combo()
-            self.analysis_label.setText(
-                "Ссылка изменена. Форматы для новой ссылки ещё не анализировались."
-            )
-
-    def _analysis_finished(self, result: AnalysisResult) -> None:
-        self.analysis_result = result
-        self.quality_combo.blockSignals(True)
-        self.quality_combo.clear()
-
-        if result.heights:
-            self.quality_combo.addItem(f"Лучшее доступное ({result.max_height}p)", result.max_height)
-            for height in result.heights:
-                self.quality_combo.addItem(f"До {height}p", height)
-            self.quality_combo.setCurrentIndex(0)
-            self.analysis_label.setText(
-                f"Проанализировано: {result.title}\n"
-                f"Максимальное доступное качество: {result.max_height}p. "
-                "Скачивание видео будет использовать выбранное значение из списка."
-            )
-        else:
-            self.quality_combo.addItem("Без ограничения", 0)
-            self.quality_combo.setCurrentIndex(0)
-            self.analysis_label.setText(
-                f"Проанализировано: {result.title}\n"
-                "Список разрешений определить не удалось. Скачивание будет без ограничения качества."
-            )
-
-        self.quality_combo.blockSignals(False)
-        self._save_ui_to_settings()
-
-    def analyze_clicked(self) -> None:
-        url = self.url_input.text().strip()
-        if not url:
-            QMessageBox.warning(self, "Нет ссылки", "Вставь ссылку на видео.")
-            return
-        self._save_ui_to_settings()
-        self._start_worker(JobWorker("analyze", url=url, use_cookies=self.settings.use_cookies))
-
-    def download_clicked(self, mode: str) -> None:
-        url = self.url_input.text().strip()
-        if not url:
-            QMessageBox.warning(self, "Нет ссылки", "Вставь ссылку на видео.")
-            return
-        self._save_ui_to_settings()
-        request = DownloadRequest(
-            url=url,
-            mode=mode,
-            download_dir=Path(self.settings.download_dir),
-            max_height=self.settings.max_height,
-            use_cookies=self.settings.use_cookies,
-            convert_video_to_mp4=self.settings.convert_video_to_mp4,
-        )
-        self._start_worker(JobWorker("download", request=request))
 
     def download_ffmpeg_clicked(self) -> None:
         status = check_ffmpeg_status()
