@@ -18,7 +18,7 @@ GITHUB_API_LATEST = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest"
 DENO_GITHUB_API_LATEST = "https://api.github.com/repos/denoland/deno/releases/latest"
 FFMPEG_RELEASE_VERSION_URL = "https://www.gyan.dev/ffmpeg/builds/release-version"
 YTDLP_EXE_LATEST_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
-FFMPEG_ZIP_URL = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+FFMPEG_7Z_URL = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.7z"
 DENO_ZIP_URL = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip"
 PROGRESS_PREFIX = "__CLIPSAVE_PROGRESS__:"
 
@@ -57,6 +57,8 @@ def _download_url_to_file(url: str, target: Path, timeout: int, progress: Callab
                 if percent != last_percent:
                     last_percent = percent
                     _emit_percent(progress, percent, label)
+        if total and downloaded != total:
+            raise RuntimeError("Архив скачан не полностью. Повторите загрузку.")
         if total > 0:
             _emit_percent(progress, 100, label)
 
@@ -308,17 +310,18 @@ def _find_7zip_exe() -> Path | None:
 
 def _extract_archive_with_7zip(archive_path: Path, extract_dir: Path, progress: Callable[[str], None] | None = None) -> None:
     seven_zip = _find_7zip_exe()
-    if not seven_zip:
-        raise RuntimeError(
-            "Стандартная распаковка архива FFmpeg не сработала, а 7-Zip не найден. "
-            "Установи 7-Zip или добавь 7z.exe в PATH, затем повтори установку FFmpeg."
-        )
+    if seven_zip:
+        command = [str(seven_zip), "x", str(archive_path), f"-o{extract_dir}", "-y"]
+    else:
+        tar = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "tar.exe"
+        if not tar.is_file():
+            raise RuntimeError("Для распаковки FFmpeg требуется системный tar.exe или 7-Zip.")
+        command = [str(tar), "-xf", str(archive_path), "-C", str(extract_dir)]
 
     if progress:
-        progress(f"Стандартная распаковка не сработала. Пробую распаковать через 7-Zip: {seven_zip}")
-
+        progress("Распаковка FFmpeg…")
     completed = subprocess.run(
-        [str(seven_zip), "x", str(archive_path), f"-o{extract_dir}", "-y"],
+        command,
         cwd=str(APP_DIR),
         text=True,
         stdout=subprocess.PIPE,
@@ -371,26 +374,20 @@ def download_ffmpeg(progress: Callable[[str], None] | None = None) -> None:
     if progress:
         progress("Скачиваю FFmpeg release essentials для Windows...")
 
-    fd, tmp_name = tempfile.mkstemp(prefix="ffmpeg-", suffix=".zip", dir=str(APP_DIR))
+    fd, tmp_name = tempfile.mkstemp(prefix="ffmpeg-", suffix=".7z", dir=str(APP_DIR))
     os.close(fd)
     tmp_path = Path(tmp_name)
 
     try:
-        _download_url_to_file(FFMPEG_ZIP_URL, tmp_path, 180, progress, "Скачивание ffmpeg")
+        _download_url_to_file(FFMPEG_7Z_URL, tmp_path, 180, progress, "Скачивание ffmpeg")
 
         if tmp_path.stat().st_size < 10 * 1024 * 1024:
             raise RuntimeError("Скачанный архив FFmpeg подозрительно маленький. Установка отменена.")
 
         with tempfile.TemporaryDirectory(prefix="ffmpeg-extract-", dir=str(APP_DIR)) as extract_name:
             extract_dir = Path(extract_name)
-            try:
-                with zipfile.ZipFile(tmp_path) as archive:
-                    archive.extractall(extract_dir)
-            except (zipfile.BadZipFile, NotImplementedError, RuntimeError) as exc:
-                if progress:
-                    progress(f"Стандартная распаковка ZIP не сработала: {exc}")
-                _extract_archive_with_7zip(tmp_path, extract_dir, progress)
-
+            _emit_percent(progress, 0, "Распаковка FFmpeg")
+            _extract_archive_with_7zip(tmp_path, extract_dir, progress)
             _install_ffmpeg_from_extracted_dir(extract_dir)
 
         if progress:

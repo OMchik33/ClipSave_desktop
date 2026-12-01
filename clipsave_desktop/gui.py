@@ -158,8 +158,9 @@ class MainWindow(QMainWindow):
         self.conversion.setObjectName("conversion")
         self.conversion.setFixedHeight(25)
         self.conversion.setValue(0)
-        self.conversion.setFormat("Перекодирование в MP4 · ожидание")
+        self.conversion.setFormat("Перекодирование в MP4 · %p%")
         page.addWidget(self.conversion)
+        self.conversion.hide()
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setMaximumHeight(145)
@@ -354,10 +355,8 @@ class MainWindow(QMainWindow):
             self._next_title()
             return
         req = self.pending.pop(0)
-        self.is_converting = False
+        self.conversion.hide()
         self.conversion.setValue(0)
-        self.conversion.setFormat("Перекодирование в MP4 · ожидание" if req.mode == "video" and req.convert_video_to_mp4
-                                  else "Перекодирование в MP4 · не используется")
         self.progress.setFormat(f"Скачивание · {self.completed + 1} из {self.total} · %p%")
         self._state(req.url, "Скачивание…")
         self.log.appendPlainText(self.titles.get(req.url) or req.url)
@@ -375,15 +374,20 @@ class MainWindow(QMainWindow):
             if self.batch_active and self.worker and self.worker.request:
                 self._state(self.worker.request.url, f"{label} · {percent}%")
                 if label == "Перекодирование MP4":
-                    self.is_converting = True
-                    self.conversion.setFormat("Перекодирование в MP4 · %p%")
                     self.conversion.setValue(percent)
-                    self.progress.setValue((self.completed + 1) * 100 // self.total)
+                    self.conversion.setVisible(percent < 100)
+                    self.progress.setValue((self.completed * 100 + 99) // self.total)
                     return
-                self.progress.setValue(max(self.progress.value(), (self.completed * 100 + percent) // self.total))
+                self.progress.setValue((self.completed * 100 + min(percent, 99)) // self.total)
                 self.progress.setFormat(f"Скачивание · {self.completed + 1} из {self.total} · %p%")
             else:
-                self.progress.setValue(percent)
+                if label == "Распаковка FFmpeg":
+                    self.progress.setRange(0, 0)
+                    self.progress.setFormat(label)
+                else:
+                    self.progress.setRange(0, 100)
+                    self.progress.setFormat(f"{label} · %p%")
+                    self.progress.setValue(min(percent, 99))
             return
         self.log.appendPlainText(text)
 
@@ -391,21 +395,26 @@ class MainWindow(QMainWindow):
         self.log.appendPlainText(f"Ошибка: {error}")
         if self.batch_active:
             req = self.worker.request
-            if self.is_converting:
-                self.conversion.setFormat("Перекодирование в MP4 · ошибка")
+            self.conversion.hide()
             self._state(req.url, "Ошибка")
             self.items[req.url].setToolTip(1, error)
             if req.mode == "video" and req.max_height and self.worker.can_retry:
                 self.retry_requests.append(req)
         else:
+            self.progress.setRange(0, 100)
+            self.progress.setValue(0)
+            self.progress.setFormat("Ошибка")
             QMessageBox.warning(self, "Ошибка", error)
 
     def _worker_finished(self):
         if self.batch_active:
             req = self.worker.request
-            if req.mode == "video" and req.convert_video_to_mp4 and not self.is_converting:
-                self.conversion.setFormat("Перекодирование в MP4 · пропущено")
+            self.conversion.hide()
             self._state(req.url, "Готово")
+        else:
+            self.progress.setRange(0, 100)
+            self.progress.setValue(100)
+            self.progress.setFormat("Готово · %p%")
         self.log.appendPlainText("Задача завершена.")
 
     def _thread_finished(self):
@@ -486,6 +495,9 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Задача уже выполняется", "Дождись завершения текущей задачи.")
             return
 
+        if not self.batch_active:
+            self.progress.setRange(0, 0)
+            self.progress.setFormat("Подготовка…")
         self.thread = QThread(self)
         self.worker = worker
         self.worker.moveToThread(self.thread)
