@@ -2,7 +2,8 @@
 
 ClipSave — приложение для Windows 11, которое скачивает видео, аудио, обложки и русские субтитры через `yt-dlp`.
 
-<img width="537" height="637" alt="image" src="https://github.com/user-attachments/assets/6d243208-22d4-4f65-ae8f-5f92dbd06b77" />
+<img width="586" height="693" alt="image" src="https://github.com/user-attachments/assets/d989cb4b-8bef-43d1-a6b5-7eb0aff283de" />
+
 
 
 ## Как пользоваться
