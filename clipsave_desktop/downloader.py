@@ -474,15 +474,18 @@ def download_media(request: DownloadRequest, progress: Callable[[str], None]) ->
         raise DownloadError(f"Неизвестный режим: {request.mode}")
 
     if request.mode == "subtitles":
-        cmd = _base_command(request) + [
-            "--skip-download", "--write-subs", "--write-auto-subs",
-            "--sub-langs", "ru,ru-orig", "--sub-format", "srt/vtt/best", request.url,
+        base = _base_command(request) + [
+            "--skip-download", "--write-subs", "--write-auto-subs", "--sub-format", "srt/vtt/best",
         ]
-        code, output = _run_command(cmd, progress)
-        if code or "no subtitles" in output.lower():
-            raise DownloadError(_short_error(output) if code else "Русские субтитры недоступны.")
-        progress("Русские субтитры скачаны.")
-        return
+        for language in ("ru", "ru-orig"):
+            cmd = base + ["--sub-langs", language, request.url]
+            code, output = _run_command(cmd, progress)
+            if code:
+                raise DownloadError(_short_error(output))
+            if "no subtitles" not in output.lower():
+                progress("Русские субтитры скачаны.")
+                return
+        raise DownloadError("Русские субтитры недоступны.")
 
     if request.mode == "thumbnail":
         cmd = _base_command(request) + [
